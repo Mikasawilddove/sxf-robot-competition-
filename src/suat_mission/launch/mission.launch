@@ -4,7 +4,8 @@
   <arg name="workspace_root" default="/home/spark/SUAT/spark"/>
   <arg name="navigation_speed" default="fast"/>
   <arg name="navigation_planner_mode" default=""/>
-  <arg name="geometry_file" default="$(arg workspace_root)/data/calibration/field_20261117/pickup_geometry_visual_20261119.yaml"/>
+  <!-- The field entry resolves the official calibration before launching ROS. -->
+  <arg name="geometry_file"/>
   <arg name="instances_topic" default="/suat/perception/grasp_instances"/>
   <arg name="start_grasp_observer" default="true"/>
   <arg name="start_perception" default="false"/>

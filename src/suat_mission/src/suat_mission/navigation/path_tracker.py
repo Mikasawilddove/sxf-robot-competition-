@@ -12,7 +12,8 @@ def angle_error(target, current):
 class PathTracker:
     LOOKAHEAD = .16
 
-    def __init__(self, points, yaw, xy_tolerance, yaw_tolerance, speed, contact_end=None):
+    def __init__(self, points, yaw, xy_tolerance, yaw_tolerance, speed, contact_end=None,
+                 *, board_terminal_stop=False):
         self.points = [tuple(points[0])]
         self.lengths = [0.]
         self.contact_end = contact_end
@@ -27,6 +28,10 @@ class PathTracker:
         self.speed = speed
         self.progress = 0.
         self.position_reached = False
+        self.board_terminal_stop = board_terminal_stop
+        self.settle_before_turn = False
+        # The departure segment already provides the initial heading.
+        self.aligning_to_path = contact_end is None
         self.v = self.w = 0.
 
     def command(self, pose, measured_w, dt, in_contact, *, measured_v=0.):
@@ -48,8 +53,18 @@ class PathTracker:
                     best = min(best, (math.hypot(x-a[0]-fraction*dx, y-a[1]-fraction*dy), progress))
             if best[0] < float('inf'):
                 self.progress = best[1]
-            if not in_contact and end-self.progress <= self.LOOKAHEAD and distance <= .65*self.xy_tolerance:
+            capture = (.90 if self.board_terminal_stop else .65) * self.xy_tolerance
+            if not in_contact and self.near_goal and distance <= capture:
                 self.position_reached = True
+                self.settle_before_turn = self.board_terminal_stop
+        if self.settle_before_turn:
+            self.v = self.w = 0.
+            if abs(measured_v) >= .015 or abs(measured_w) >= .03:
+                return self.v, self.w
+            self.settle_before_turn = False
+            # A brake that takes the base outside the accepted XY envelope
+            # still needs path tracking before turning to face the board.
+            self.position_reached = distance <= self.xy_tolerance
         if self.position_reached:
             error = angle_error(self.goal_yaw, yaw)
             target_v = 0.
@@ -68,14 +83,21 @@ class PathTracker:
                         tx, ty = (a[0]+fraction*(b[0]-a[0]), a[1]+fraction*(b[1]-a[1]))
                         break
             error = angle_error(math.atan2(ty-y,tx-x), yaw)
-            target_v = min(self.speed['linear'], 1.4*max(distance, end-self.progress))
+            target_v = self.speed['linear']
             if not in_contact and self.near_goal:
-                target_v = min(target_v, max(0., distance-.35*self.xy_tolerance))
+                remaining = max(0., distance-.35*self.xy_tolerance)
+                target_v = min(target_v, braking_speed(remaining, self.speed['accel_linear']))
             target_v *= max(0., math.cos(error)-.15)/.85
+            if self.aligning_to_path and not in_contact:
+                if abs(error) > .30:
+                    target_v = 0.
+                else:
+                    self.aligning_to_path = False
         if self.position_reached and abs(error) <= .6*self.yaw_tolerance:
             target_w = 0.
         else:
-            cap = self.speed['angular']
+            cap = min(self.speed['angular'],
+                      braking_speed(abs(error), self.speed['accel_angular']))
             target_w = max(-cap, min(cap, 1.8*error-.30*measured_w))
         self.v = self.slew(self.v, target_v, self.speed['accel_linear']*dt)
         self.w = self.slew(self.w, target_w, self.speed['accel_angular']*dt)

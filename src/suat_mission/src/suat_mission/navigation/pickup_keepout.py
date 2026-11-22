@@ -29,6 +29,19 @@ class PickupKeepout:
         self.half = size / 2 + padding
         self.precise_pickup = record.get('rasterize_brick_array_only') is True
         self.raster_half = size / 2 if self.precise_pickup else self.half
+        self.max_height_after_cake_mm = record.get('max_height_after_cake_mm')
+        if self.max_height_after_cake_mm is not None and (
+                type(self.max_height_after_cake_mm) not in (int, float)
+                or not math.isfinite(self.max_height_after_cake_mm) or self.max_height_after_cake_mm <= 0):
+            raise ValueError('invalid height for the central block array')
+
+    def radius_for_payload(self, base_radius, loaded_radius, lowest_overhang_mm):
+        if (self.max_height_after_cake_mm is not None
+                and type(lowest_overhang_mm) in (int, float)
+                and math.isfinite(lowest_overhang_mm)
+                and lowest_overhang_mm > self.max_height_after_cake_mm):
+            return base_radius
+        return loaded_radius
 
     @classmethod
     def load(cls, root, binding, filename=KEEP_OUT_FILE):

@@ -138,18 +138,22 @@ def inspect_serial_config(config, binding):
     try:
         scope=scope_from_config(config)
         geometry=PickupGeometry.load(config['pickup_geometry_file'])
-        if geometry.values.get('grasp_xy_source')=='official-planar':
-            models=geometry.values.get('official_planar',{}).get('planes',[])
-            for label in scope.labels:
-                if not any(label in p['labels'] and p.get('top_z_mm') is not None
-                           and p.get('image_size') is not None for p in models):
-                    issues.append({'code':'official_calibration.'+label,
-                                   'detail':'factory model missing a known plane height or calibrated image size'})
+        models = geometry.values.get('official_planar', {}).get('planes', [])
+        for label in scope.labels:
+            if geometry.grasp_source(label) == 'official-planar' and not any(
+                    label in p['labels'] and p.get('top_z_mm') is not None
+                    and p.get('image_size') is not None for p in models):
+                issues.append({'code':'official_calibration.'+label,
+                               'detail':'factory model missing a known plane height or calibrated image size'})
         for point in scope.required_points:
             if not finite_vector(config.get('waypoints',{}).get(point),3):
                 issues.append({'code':'waypoint.'+point,'detail':'recorded task station missing'})
         for key in ('observation_pose_mm','transport_pose_mm','empty_travel_pose_mm'):
             geometry.check_pose(geometry.vector(key,3))
+        view_pose = config.get('cake_left_view_pose_mm')
+        if not finite_vector(view_pose,3):
+            raise ValueError('cake_left_view_pose_mm requires a finite [x, y, z]')
+        geometry.check_pose(view_pose,side_view=True)
         for zone in scope.delivery_zones:
             if geometry.values.get('placement_mode')=='visual_red_zone':continue
             slots=geometry.values.get('drop_slots_arm_mm',{}).get(zone,[])

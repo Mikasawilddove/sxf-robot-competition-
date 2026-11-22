@@ -105,7 +105,9 @@ def main(argv=None, *, entered_at=None):
         print('Start sent once. Waiting for the automatic result; Ctrl+C requests an intervention stop.')
         wait(done, args.report_timeout)
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report.get('status') == 'completed' and not report.get('recording_or_stop_error') else 2
+        if report.get('recording_or_stop_error') or report.get('stop_error'):
+            return 2
+        return {'completed': 0, 'partial': 1}.get(report.get('status'), 2)
     except KeyboardInterrupt:
         publish({'command': 'stop'})
         print('Operator stop requested; inspect the saved result and actual robot state.', file=sys.stderr)

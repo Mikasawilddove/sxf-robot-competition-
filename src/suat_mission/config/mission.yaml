@@ -1,19 +1,25 @@
 # 正式串联执行器：现场数据由pickup_geometry_file读取，不改写旧后端的verified开关。
 execution_backend: serial_rgbd
-pickup_geometry_file: data/calibration/field_20261117/pickup_geometry_visual_20261119.yaml
+arm_serial_device: ""
+pickup_geometry_file: data/calibration/official/competition_geometry.yaml
+official_calibration_profile: data/calibration/official/competition_full.yaml
 recorded_route_file: data/navigation/recorded_stations_20261115.json
 additional_waypoints_file: data/waypoints/collection_bcd_candidates_20261117.json
 board_geometry_file: data/calibration/board_view_candidates/classification_arrival_20261115_03_v1.json
-# 当前 640x480 相机画面下的候选四角（左上、右上、右下、左下）。
-# 仅适用于目前观察姿态；相机、机器人或板面移动后需要重新核对。
-board_view_candidate:
-  geometry_id: classification_view_20261119_camera_candidate
-  image_size: [640, 480]
-  corners: [[35, 120], [485, 65], [510, 165], [35, 240]]
-max_base_alignments: 2
-max_base_adjustment_mm: 100.0
+board_forward_4cm: true
 base_alignment_tolerance_m: 0.01 # 软件请求，不代表底盘已经实测达到1cm
+# 规则中每格中心间距：100 mm 物块 + 45 mm 间隔。抓取参考 X 来自实抓回放。
+cake_grid_pitch_mm: 145.0
+cake_pickup_reference_x_mm: 347.95
 manipulation_confirm_frames: 2
+cake_left_view_pose_mm: [70.21, 148.21, 113.0]
+# User measurement from the base centre with the cake in the left hold pose, 2026-11-21.
+cake_left_carry_clearance:
+  pose_mm: [70.21, 148.21, 113.0]
+  outer_radius_mm: 230.0
+  lowest_overhang_mm: 140.0
+# left_loaded_clearance_by_label and left_empty_travel_clearance take the same
+# keys. Empty travel must match cake_pickup_view_left_mm.
 holding_observation_timeout: 2.0
 max_pick_retries: 1
 allow_cake_degradation: false
@@ -33,14 +39,13 @@ board_reverse: false # true 表示从右向左或从下向上
 board_votes: 3
 board_frames: 8
 board_timeout: 12.0
-board_min_confidence: 0.6
 board_roi: [] # 原图[xmin,ymin,xmax,ymax]；须填ROI或board_corners，缺几何不能READY。
 target_min_confidence: 0.6
 target_frames: 5
 target_min_frames: 3
 target_max_distance_px: 35.0
 target_roi: []
-# 单蛋糕走已录路线的西侧站。四侧接近站只在显式选择的 full 配置中使用。
+# 单蛋糕以实录西侧站为基准，前移量由停车后的前排方块观测计算。
 sorting_points: [Sorting_W]
 each_count: 3
 mission_timeout: 600.0
@@ -66,7 +71,6 @@ arm_z_bounds: [] # [zmin, zmax]，包含抓取、抬升和放置高度
 grasp_z: {} # cake、teddybear、clock、banana 各自的目标高度 mm
 approach_offset: 0.0 # mm，必须设为现场验证过的正数
 lift_offset: 0.0 # mm，必须设为现场验证过的正数
-drop_poses: {} # A/B/C/D: [x, y, z] mm；逐区现场确认
 # 两个话题必须由实际的独立反馈源发布，禁止连接厂家指令缓存来冒充反馈。
 arm_arrived_topic: /suat/arm_arrived
 object_attached_topic: /suat/object_attached

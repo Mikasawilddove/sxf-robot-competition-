@@ -11,7 +11,7 @@ def _pose(values):
     return tuple(map(float, values))
 
 
-def board_station_candidates(route_pose, binding, records):
+def board_station_candidates(route_pose, binding, records, *, forward_4cm=False):
     """Return view candidates in evidence order. Navigation and live reading still decide."""
     route = _pose(route_pose)
     if not isinstance(records, dict) or records.get('schema') != 2 or records.get('frame_id') != 'map':
@@ -34,11 +34,14 @@ def board_station_candidates(route_pose, binding, records):
             seen.add(pose)
             options.append({'id': name, 'pose': pose, 'view_evidence': evidence})
 
+    x, y, yaw = latest
+    if forward_4cm:
+        forward = (x + .04 * math.cos(yaw), y + .04 * math.sin(yaw), yaw)
+        add('latest_forward_4cm', forward, '4 cm forward from the latest recording; live read required')
     add('latest_recording', latest, 'board visible in field notes; live read required')
     previous = metadata.get('previous_station_pose')
     if previous is not None:
         add('recorded_reference', _pose(previous), 'recorded reference board view')
-    x, y, yaw = latest
     for index, adjustment in enumerate(metadata.get('waypoint_adjustments', ()), start=1):
         pose = _pose(adjustment.get('new_pose'))
         if pose != latest:

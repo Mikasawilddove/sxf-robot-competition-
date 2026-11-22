@@ -137,8 +137,8 @@ def goal_is_free(grid, x, y, radius=GOAL_PREFILTER_RADIUS_M):
     return blocked_footprint_cell(grid, x, y, radius) is None
 
 
-def blocked_footprint_cell(grid, x, y, radius):
-    """Return the first occupied, unknown or out-of-grid cell within the footprint."""
+def blocked_footprint_cell(grid, x, y, radius, *, outside_blocks=True):
+    """Find a blocking cell. Route previews may be limited to the visible window."""
     resolution, width, height = grid['resolution'], grid['width'], grid['height']
     ox, oy = grid['origin']
     if not all(math.isfinite(v) for v in (x, y, radius, resolution)) or resolution <= 0 or radius <= 0:
@@ -152,7 +152,12 @@ def blocked_footprint_cell(grid, x, y, radius):
             dy = max(oy+row*resolution-y, 0.0, y-(oy+(row+1)*resolution))
             if dx*dx+dy*dy > radius*radius:
                 continue
-            value = grid['data'][row*width+col] if 0 <= col < width and 0 <= row < height else None
+            if 0 <= col < width and 0 <= row < height:
+                value = grid['data'][row*width+col]
+            elif outside_blocks:
+                value = None
+            else:
+                continue
             if value != 0:
                 return {'index': [col, row], 'value': value,
                         'cell_center_xy': [ox+(col+.5)*resolution, oy+(row+.5)*resolution]}

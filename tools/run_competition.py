@@ -269,8 +269,8 @@ def main():
                         help='select an alternate mission configuration, including its geometry')
     parser.add_argument('--geometry',type=Path,help='explicit existing measured/baseline geometry resource')
     parser.add_argument('--calibration',type=Path,help='optional factory coefficient profile, read once for this run')
-    parser.add_argument('--grasp-source',choices=('dlt','official-planar'),default='dlt',
-                        help='DLT remains default; official-planar requires a matching height model')
+    parser.add_argument('--grasp-source',choices=('official-planar',),default='official-planar',
+                        help='Use the configured thefile.txt calibration profile')
     parser.add_argument('--calibration-preview',action='store_true',
                         help='launch observations and return without preparing or starting arm/task execution')
     args=parser.parse_args()
@@ -282,20 +282,20 @@ def main():
         parser.error('--amcl-profile requires --at-start-a')
     root=Path(__file__).resolve().parents[1]
     import yaml
-    default_config = ('mission_full_pickup_39_candidate_20261119.yaml'
+    default_config = ('mission_full.yaml'
                       if args.scope == 'full' and not args.to_board else 'mission.yaml')
     mission_config=(root/(args.mission_config or Path('src/suat_mission/config')/default_config).expanduser()).resolve()
     if not mission_config.is_file():
         parser.error('mission configuration missing: '+str(mission_config))
     configuration=yaml.safe_load(mission_config.read_text(encoding='utf-8'))
-    configured_geometry=configuration.get('pickup_geometry_file')
-    geometry=args.geometry or Path(configured_geometry or
-        'data/calibration/field_20261117/pickup_geometry_visual_20261119.yaml')
-    geometry=geometry.expanduser()
-    if not geometry.is_absolute():geometry=root/geometry
-    geometry=geometry.resolve()
-    if not args.to_board and not geometry.exists():
-        raise RuntimeError('geometry resource missing: '+str(geometry)+'; select the actual file with --geometry')
+    geometry = None
+    if not args.to_board:
+        configured_geometry = args.geometry or configuration.get('pickup_geometry_file')
+        if not configured_geometry:
+            parser.error('mission configuration requires pickup_geometry_file')
+        geometry = (root / Path(configured_geometry).expanduser()).resolve()
+        if not geometry.is_file():
+            parser.error('geometry resource missing: ' + str(geometry))
     sys.path.insert(0,str(root/'src/suat_mission/src'))
     package = str(root/'src/suat_mission')
     result = subprocess.run(['rospack', 'find', 'suat_mission'],
@@ -315,14 +315,29 @@ def main():
     from suat_mission.navigation.navigation_profiles import (
         configured_global_planner, local_planner_settings, speed_profile,
     )
-    from suat_mission.official_calibration import bind_official_geometry
     from suat_mission.navigation.pickup_keepout import KEEP_OUT_FILE
     keepout_file=configuration.get('navigation_keepout_file',KEEP_OUT_FILE)
-    profile=args.calibration.expanduser() if args.calibration is not None else None
-    if profile is not None and not profile.is_absolute():profile=root/profile
-    original_geometry=geometry
-    values=None if args.to_board else bind_official_geometry(
-        yaml.safe_load(geometry.read_text(encoding='utf-8')),profile,args.grasp_source)
+    original_geometry = geometry
+    profile = values = None
+    if not args.to_board:
+        from suat_mission.automation.scope import select_scope
+        from suat_mission.manipulation.official_calibration import bind_official_geometry
+        from suat_mission.manipulation.pickup_geometry import PickupGeometry
+
+        configured_profile = args.calibration or configuration.get('official_calibration_profile')
+        if not configured_profile:
+            parser.error('mission configuration requires official_calibration_profile')
+        profile = (root / Path(configured_profile).expanduser()).resolve()
+        values = bind_official_geometry(yaml.safe_load(geometry.read_text(encoding='utf-8')),
+                                        profile, args.grasp_source)
+        binding = PickupGeometry(values)
+        models = values['official_planar']['planes']
+        missing = [label for label in select_scope(args.scope).labels
+                   if binding.grasp_source(label) != 'official-planar'
+                   or not any(label in plane['labels'] and plane['top_z_mm'] is not None
+                              and plane['image_size'] is not None for plane in models)]
+        if missing:
+            parser.error('missing thefile.txt calibration for ' + ', '.join(missing))
     entered_at=None
     if not args.calibration_preview:
         if not sys.stdin.isatty():
@@ -433,6 +448,11 @@ def main():
     def desired_navigation(state):
         return (state and state.get('owner')=='/suat_mission'
                 and state.get('speed_profile')=='fast' and state.get('profile')=='field_path'
+                and state.get('board_terminal_stop') is True
+                and state.get('stop_replan_geometry') is True
+                and state.get('live_stop_scan_evidence') is True
+                and state.get('fixed_fast_path_tracking') is True
+                and state.get('loaded_footprint_routes') is True
                 and state.get('workspace_root') == str(root)
                 and state.get('mission_keepout') is True
                 and state.get('keepout_file',KEEP_OUT_FILE)==keepout_file
@@ -496,7 +516,10 @@ def main():
         return 0
     result=run_console(['--scope',args.scope],entered_at=entered_at)
     print('No per-stage commands are needed. Result code: '+str(result),flush=True)
-    if result:print('Mission process retained for real fault/recovery information: '+str(logs/'mission.log'),flush=True)
+    if result == 1:
+        print('Mission finished with an incomplete result. See the saved run report.',flush=True)
+    elif result:
+        print('Mission process retained for real fault/recovery information: '+str(logs/'mission.log'),flush=True)
     return result
 
 

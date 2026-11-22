@@ -120,22 +120,41 @@ class TemplateMatcher:
                 'parameters':{'slot_edges':list(slot_edges),'containment':containment,
                               'score_margin':score_margin,'score_semantics':'TM_CCOEFF_NORMED'}}
 
-    def match_board_slots(self, image):
-        """Rank the three printed classes independently in each rectified slot."""
+    def match_board_icon_row(self, image):
+        """Find the three icons in the original image using local class competition."""
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-        edges = np.linspace(0, gray.shape[1], 4, dtype=int)
-        ranks = []
-        for start, end in zip(edges, edges[1:]):
-            region = gray[:, start:end]
-            best = {}
-            for label, template in self.variants:
-                height, width = template.shape
-                if label not in OBJECTS or height > region.shape[0] or width > region.shape[1]:
+        best = {}
+        responses = []
+        for label, template in self.variants:
+            height, width = template.shape
+            if label not in OBJECTS or height > gray.shape[0] or width > gray.shape[1]:
+                continue
+            response = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+            responses.append((label, height, width, response))
+            _, score, _, (x, y) = cv2.minMaxLoc(response)
+            if label not in best or score > best[label].score:
+                best[label] = Detection(label, score, x + width/2., y + height/2., width, height)
+
+        if set(best) != set(OBJECTS):
+            return ()
+        row = sorted(best.values(), key=lambda icon: icon.x)
+        gaps = [right.x - left.x for left, right in zip(row, row[1:])]
+        width = float(np.median([icon.width for icon in row]))
+        height = float(np.median([icon.height for icon in row]))
+        if (not all(width <= gap <= 2.4 * width for gap in gaps)
+                or max(gaps) > 1.45 * min(gaps)
+                or np.ptp([icon.y for icon in row]) > .30 * height):
+            return ()
+        # Every box must favour its own class over other classes centred nearby.
+        for icon in row:
+            for label, height, width, response in responses:
+                if label == icon.label:
                     continue
-                response = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
-                _, score, _, (x, y) = cv2.minMaxLoc(response)
-                if label not in best or score > best[label].score:
-                    best[label] = Detection(label, max(0., min(1., score)),
-                                            start + x + width/2., y + height/2., width, height)
-            ranks.append(sorted(best.values(), key=lambda item: item.score, reverse=True))
-        return ranks
+                x, y = icon.x - width/2., icon.y - height/2.
+                x0 = max(0, math.floor(x - icon.width/4.))
+                y0 = max(0, math.floor(y - icon.height/4.))
+                x1 = min(response.shape[1], math.ceil(x + icon.width/4.))
+                y1 = min(response.shape[0], math.ceil(y + icon.height/4.))
+                if x0 < x1 and y0 < y1 and response[y0:y1, x0:x1].max() >= icon.score:
+                    return ()
+        return tuple(row)

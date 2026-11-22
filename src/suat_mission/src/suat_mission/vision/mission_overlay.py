@@ -51,29 +51,16 @@ def polygon(image, corners, color):
     return int(points[:, 0].min()), int(points[:, 1].min())
 
 
-def draw_board(image, view, markers, detections, zones, status, mapping, direction):
-    if view is not None:
-        polygon(image, view.corners, WHITE)
-        width, height = view.normalized_size
-        for i, zone in enumerate(zones):
-            x = width * i / 3
-            a, b = np.rint(view.to_image([(x, 0), (x, height - 1)])).astype(int).tolist()
-            cv2.line(image, tuple(a), tuple(b), WHITE, 1)
-            label = view.to_image([(x + width / 6, height - 1)])[0]
-            text(image, zone, (label[0], label[1] + 16))
-        for d in detections:
-            color = COLORS.get(d.label, WHITE)
-            left, top = d.x - d.width / 2, d.y - d.height / 2
-            right, bottom = d.x + d.width / 2, d.y + d.height / 2
-            x, y = polygon(image, view.to_image([(left, top), (right, top), (right, bottom), (left, bottom)]), color)
-            zone = mapping.get(d.label)
-            text(image, '%s %.2f%s' % (d.label, d.score, ' -> ' + zone if zone else ''), (x, y - 4), color)
-    for marker in markers:
-        x, y = polygon(image, marker['quad'], AMBER)
-        detail = marker['zone'] or marker['text'] or '?'
-        text(image, 'Marker %s  %s' % (detail, marker['source']), (x, y - 5), AMBER)
+def draw_board(image, detections, status, mapping):
+    for d in detections:
+        color = COLORS.get(d.label, WHITE)
+        left, top = d.x - d.width / 2, d.y - d.height / 2
+        right, bottom = d.x + d.width / 2, d.y + d.height / 2
+        corners = [(left, top), (right, top), (right, bottom), (left, bottom)]
+        x, y = polygon(image, corners, color)
+        zone = mapping.get(d.label)
+        text(image, '%s %.2f%s' % (d.label, d.score, ' -> ' + zone if zone else ''), (x, y - 4), color)
     text(image, 'BOARD | ' + status, (7, 18))
-    text(image, direction, (7, 35))
 
 
 def draw_scene(image, active, diagnostics, accepted, tool, hand, placement, target_top, floor, error=''):

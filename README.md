@@ -15,30 +15,22 @@
 
 ## 正式启动
 
-真机的正式工作区是 `/home/spark/SUAT/spark`。正式源码来自 `spark-direct-board-e6e4276.FZEiBY` 的实机版本，读板更新对应提交 `78f03db`。仓库收录执行代码，现场资源按原路径配置。部署时在正式路径加载 ROS 1 Noetic 与底层驱动环境，并在该路径运行 `catkin_make`。
+本分支同步 2026-11-22 真机 `/home/spark/SUAT/spark` 的正式入口。使用 Ubuntu 20.04、ROS 1 Noetic 与现有 Spark-I、SwiftPro、RealSense 驱动。在目标工作区加载底层驱动后运行 `catkin_make`。
 
 ```bash
-cd /home/spark/SUAT/spark
 bash tools/run_field_match.sh cake-only
-```
-
-将机器人摆在已标定的 A 区起点，朝 D。等待启动提示后按一次 Enter。正式入口固定选用这个工作区的 `path` 导航、`fast` 档和西侧抓取标定。启动程序会核对 `suat_mission` 解析到当前工作区。脚本启动相机、定位和任务节点，在有桌面时显示相机与 RViz。
-
-正式流程先停车读分类板，将蛋糕送入 A 区并确认落区，再按本局 B/C/D 映射搬运熊、时钟和香蕉。整场验收使用同一个入口：
-
-```bash
 bash tools/run_field_match.sh full
 ```
 
-蛋糕按实抓配套四系数求 XY，并使用 20 cm 标定面的实测接触 Z。三种普通块按自己的 RGB-D 顶面求抓取点，由控制器验证可达性。携带时使用吸盘附近的 RGB-D 证据，观测断流或确认空手时沿用停车逻辑。到放置站后继续使用原有的落区观测流程。
+选一条命令运行。机器人在 A 红区朝 D 停稳后，按提示按一次 Enter。入口使用固定 `path` 控制器和 fast 档，启动相机、定位和任务节点，并在有桌面时显示相机和 RViz。
 
-分类板校正后按左、中、右三个槽独立匹配模板，分别绑定 B、C、D。读全时写入本局映射。AR 地码保留给视觉专项观察。
+单蛋糕模式只使用实录 `Sorting_W`。如果蛋糕未被识别，程序在机械臂保持左摆时根据第一排方块的 RGB-D 位置估算前移量，沿当前朝向按净空前移，停车后重新观测。取景期间暂时缺少可靠参考或净空不足时，底盘保持停车并等待新数据。急停和比赛截止仍有效。全场模式读板后先将蛋糕送至 A，再按本局映射送普通方块至 B、C、D。
 
 ## 本地现场资源
 
 部署时保留现场已核验的选图配置、地图、起点和路线、读板与抓取标定，以及视觉所需模板。选图配置位于 `src/suat_mission/config/selected_map.yaml`，现场数据位于 `data/`，模板位于 `src/suat_mission/assets/templates/`。运行记录写入 `reports/`。这些资源和凭据由团队另行管理，公开仓库提供可审查、可回退的代码版本。
 
-正式入口读取本工作区 `data/calibration/cake_west_20cm_e6e4276/` 下配套的 `geometry.yaml`、`profile.yaml` 和 `thefile.txt`。几何配置应为同次部署版本，包含 `rgbd_pickup_labels: [clock, teddybear, banana]`。三个文件需要一起保留。
+正式入口使用本工作区的 `data/calibration/official/competition_geometry.yaml` 和 `competition_full.yaml`，后者关联分高度的 `thefile.txt`。公开配置的 `arm_serial_device` 留空，部署到真机时保留现场实际配置。
 
 正式导航使用与选图绑定的 `data/navigation/central_pickup_keepout.json` 定义中央方块区。场地版本和边界须与实物核对。全局与局部规划绕行该区，底盘输出同时按实时位姿与足迹检查。四方位取物候选须分别确认净空后才能切入正式路线。
 
@@ -51,3 +43,12 @@ bash tools/run_field_match.sh full
 主工作区已在本路径重新编译。真机预览 `competition_start_20261103_223112` 确认任务节点、导航节点和蛋糕标定均从 `/home/spark/SUAT/spark` 加载，相机提供新的 RGB-D 场景。预览阶段底盘保持取消授权，任务处于空闲。
 
 真机 `tools/west_grasp_20261121/` 是 mrobot(2) 的独立抓取工作区，包含独立源码、标定和试验记录。普通块四系数方案仍在该处单独验收。
+
+## 2026-11-22 离线全流程回放
+
+从真机正式源码快照运行两个正式入口，ROS、底盘、串口和相机输入由离线回放提供。
+
+- `cake-only` 从原录西侧点补位一次，A 区确认放置 1 次，退出码 0。
+- `full` 确认 A 区 1 次，B、C、D 各 3 次，退出码 0。
+
+新版真机整轮仍待复测。现场资源、设备标识和原始日志由团队本地保存。

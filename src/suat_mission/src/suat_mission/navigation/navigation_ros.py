@@ -19,7 +19,7 @@ from std_srvs.srv import Trigger
 import tf2_ros
 
 from suat_mission.navigation.navigation_map import load_binding,verify_map
-from suat_mission.navigation.navigation_gate import goal_check_radius, goal_is_free
+from suat_mission.navigation.navigation_gate import blocked_footprint_cell, goal_check_radius, goal_is_free
 from suat_mission.navigation.navigation_budget import NavigationBudget
 from suat_mission.navigation.navigation_profiles import (
     CONTROLLER_HZ, configured_global_planner, LOCAL_PLANNER_PLUGIN, PLANNER_NAMESPACE,
@@ -34,6 +34,27 @@ from suat_mission.navigation.corner_egress import contact_path,contact_handoffs
 from suat_mission.navigation.pickup_keepout import KEEP_OUT_FILE, PLANNING_MAP_TOPIC, PickupKeepout, is_pickup_station
 
 
+REPLAN_PATH_ERRORS = frozenset((
+    'path footprint blocked in live_costmap',
+    'terminal footprint did not clear while stopped',
+    'recovery path approaches the initial wall beyond raster uncertainty',
+    'new live obstacle appeared on the departure path',
+    'navigation deadline reached',
+))
+
+
+def snapshot_footprint_clear(snapshot, x, y, radius, *, outside_blocks=True):
+    """Check a map-frame footprint against the stopped live grid."""
+    if snapshot['frame'] == 'odom':
+        map_pose, odom_pose = snapshot['pose'], snapshot['odom']
+        dx, dy = x-map_pose[0], y-map_pose[1]
+        rotation = odom_pose[2]-map_pose[2]
+        c, s = math.cos(rotation), math.sin(rotation)
+        x, y = odom_pose[0]+c*dx-s*dy, odom_pose[1]+s*dx+c*dy
+    return blocked_footprint_cell(snapshot['grid'], x, y, radius,
+                                  outside_blocks=outside_blocks) is None
+
+
 def yaw(q):
     return math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
 
@@ -43,8 +64,13 @@ class NavigationPlanError(ValueError):
     STATION_ERRORS = frozenset((
         'goal body footprint is blocked on selected map', 'no complete live plan',
         'one leg exceeds 8 m', 'pickup endpoint lacks stopping clearance from the brick array',
+        'pickup view adjustment lacks a clear short approach',
         'live planner returned a partial path', 'live path crosses central pickup keepout',
         'live path body overlaps occupied or unknown saved map cells',
+        'no clear automatic departure connection to the recorded goal',
+        'stopped pose remains blocked in the fresh local costmap',
+        'fresh local costmap blocks the new route',
+        'no whole-body path on saved map',
     ))
 
     def __init__(self, message, plan):
@@ -69,11 +95,13 @@ class Navigator:
         self.keepout=PickupKeepout.load(root,self.binding,keepout_file) if self.owner=='/suat_mission' else None
         footprint=rospy.get_param('/move_base/global_costmap/footprint','[]')
         if footprint not in (None,'','[]',[]):raise ValueError('field validator requires a circular footprint')
-        self.radius=float(rospy.get_param('/move_base/global_costmap/robot_radius',.20))+float(rospy.get_param('/move_base/global_costmap/footprint_padding',.02))
+        self.footprint_padding = float(rospy.get_param('/move_base/global_costmap/footprint_padding', .02))
+        self.radius = float(rospy.get_param('/move_base/global_costmap/robot_radius', .20)) + self.footprint_padding
         if not math.isfinite(self.radius) or self.radius<=0:raise ValueError('invalid configured body radius')
         self.buffer=tf2_ros.Buffer();self.listener=tf2_ros.TransformListener(self.buffer)
         self.lock=threading.RLock();self.odom=None;self.state=None;self.state_at=0.
         self.output_stats=None
+        self.replan_snapshot=None
         self.subs=[rospy.Subscriber('/odom',Odometry,self.on_odom,queue_size=1),
                    rospy.Subscriber('/cmd_vel',Twist,self.on_output,queue_size=20),
                    rospy.Subscriber('/suat/navigation/state',String,self.on_state,queue_size=1)]
@@ -115,8 +143,8 @@ class Navigator:
             p,q=msg.pose.pose.position,msg.pose.pose.orientation
             return [p.x,p.y,yaw(q)],msg.twist.twist.linear.x,msg.twist.twist.angular.z,time.monotonic()-at
 
-    def grid(self):
-        topic=PLANNING_MAP_TOPIC if self.keepout is not None else '/map'
+    def grid(self, *, include_keepout=True):
+        topic=PLANNING_MAP_TOPIC if include_keepout and self.keepout is not None else '/map'
         return verify_map(rospy.wait_for_message(topic,OccupancyGrid,timeout=4),self.binding)
 
     @staticmethod
@@ -126,35 +154,77 @@ class Navigator:
         msg.pose.orientation.z=math.sin(pose[2]/2);msg.pose.orientation.w=math.cos(pose[2]/2)
         return msg
 
-    def plan(self,start,goal,grid,*,pickup_approach=False,pickup_station=False):
+    def plan(self,start,goal,grid,*,pickup_approach=False,pickup_station=False,pickup_view_grid=None,
+             payload_outer_radius_mm=None, payload_lowest_overhang_mm=None, replan_snapshot=None):
+        radius = self.radius
         evidence={'start_pose':list(start),'goal_pose':list(goal),'frame_id':'map',
-                  'body_radius_m':self.radius,'max_leg_length_m':8.,'planning_attempts':[],
+                  'body_radius_m':radius,'max_leg_length_m':8.,'planning_attempts':[],
                   'planner_policy':'shortest_valid_contact_handoff_fix03'}
         def reject(message):
             evidence['error']=message
             raise NavigationPlanError(message,evidence)
+        if payload_outer_radius_mm is not None:
+            if (type(payload_outer_radius_mm) not in (int, float)
+                    or not math.isfinite(payload_outer_radius_mm) or payload_outer_radius_mm <= 0.):
+                reject('left carry outer radius unavailable')
+            if self.planner_mode != 'path':
+                reject('loaded footprint requires the field path controller')
+            radius = max(radius, payload_outer_radius_mm / 1000. + self.footprint_padding)
+            evidence['body_radius_m'] = radius
+        keepout_radius = (self.keepout.radius_for_payload(self.radius, radius, payload_lowest_overhang_mm)
+                          if self.keepout is not None and payload_outer_radius_mm is not None else radius)
+        evidence['central_keepout_radius_m'] = keepout_radius
+        raw_grid = self.grid(include_keepout=False) if keepout_radius < radius else None
+        grid_radius = keepout_radius if raw_grid is not None else radius
         if (len(start)!=3 or len(goal)!=3 or
                 not all(math.isfinite(v) for v in list(start)+list(goal))):
             reject('invalid navigation pose')
-        if self.keepout is not None and min(self.keepout.distance(start),self.keepout.distance(goal))<=self.radius:
+        if self.keepout is not None and min(self.keepout.distance(start),self.keepout.distance(goal))<=keepout_radius:
             reject('start or goal body overlaps central pickup keepout')
-        start_clear=goal_is_free(grid,*start[:2],radius=self.radius)
-        goal_radius=goal_check_radius(self.radius)
+        start_clear = (goal_is_free(grid,*start[:2],radius=grid_radius)
+                       and (raw_grid is None or goal_is_free(raw_grid,*start[:2],radius=radius)))
+        if payload_outer_radius_mm is not None and not start_clear:
+            reject('start footprint is blocked with the left payload')
+        goal_radius = grid_radius if raw_grid is not None else goal_check_radius(radius)
+        if pickup_view_grid is not None:
+            if (not start_clear or self.keepout is None or not self.keepout.segment_clear(
+                    start,goal,goal_check_radius(radius,precise_pickup=True))):
+                reject('pickup view adjustment lacks a clear straight approach')
+            if not goal_is_free(pickup_view_grid,*goal[:2],radius=goal_radius):
+                reject('goal body footprint is blocked on selected map')
+            # The raw walls use the station reserve and the central array
+            # uses its analytic reserve. Keep the whole body clear in the
+            # rasterized planning grid all the way to the endpoint.
+            goal_radius=radius
         if pickup_approach or pickup_station:
             if self.keepout is None or not self.keepout.precise_pickup:
                 reject('pickup endpoint requires the matching keepout profile')
-            goal_radius=goal_check_radius(self.radius,precise_pickup=True)
+            goal_radius=goal_check_radius(radius,precise_pickup=True)
             if self.keepout.distance(goal)<=goal_radius:
                 reject('pickup endpoint lacks stopping clearance from the brick array')
         if pickup_approach:
             if not start_clear or math.dist(start[:2],goal[:2])>.101:
                 reject('pickup approach requires a clear start and a correction within 10 cm')
-            if (not StaticPlanner(grid,radius=self.radius).segment_free(start,goal)
-                    or not self.keepout.segment_clear(start,goal,self.radius)):
+            if (not StaticPlanner(grid,radius=radius).segment_free(start,goal)
+                    or not self.keepout.segment_clear(start,goal,radius)):
                 reject('direct pickup approach intersects the floor obstacles or brick clearance')
-        if not goal_is_free(grid,*goal[:2],radius=goal_radius):
+        if (not goal_is_free(grid,*goal[:2],radius=goal_radius)
+                or (raw_grid is not None and not goal_is_free(raw_grid,*goal[:2],radius=radius))):
             reject('goal body footprint is blocked on selected map')
-        checker=StaticPlanner(grid,radius=self.radius)
+        checker = StaticPlanner(grid,radius=grid_radius)
+        actual_checker = StaticPlanner(raw_grid,radius=radius) if raw_grid is not None else checker
+        recovery_checker = None
+        if replan_snapshot is not None:
+            def extra_clear(x, y, checked_radius):
+                outer = checked_radius + radius - grid_radius
+                return ((raw_grid is None or goal_is_free(raw_grid, x, y, outer))
+                        and snapshot_footprint_clear(replan_snapshot, x, y, outer, outside_blocks=False))
+
+            evidence.update(replanned_from_stop=True, local_grid_at=replan_snapshot['grid_at'])
+            recovery_checker = StaticPlanner(grid, radius=grid_radius, keepout=self.keepout,
+                                             extra_clear=extra_clear)
+            if start_clear and not extra_clear(*start[:2], grid_radius):
+                reject('stopped pose remains blocked in the fresh local costmap')
         def live_points(a,b):
             attempt={'planner_start':list(a),'planner_goal':list(b)}
             evidence['planning_attempts'].append(attempt)
@@ -177,6 +247,9 @@ class Navigator:
                 raise ValueError('live planner returned a partial path')
             return [tuple(a[:2])]+points+[tuple(b[:2])],attempt
         def checked(points,handoff,attempt):
+            if recovery_checker is not None and not all(recovery_checker.segment_free(a,b)
+                                                       for a,b in zip(points,points[1:])):
+                raise ValueError('fresh local costmap blocks the new route')
             points=[tuple(start[:2])]+points+[tuple(goal[:2])]
             segments=[math.dist(a,b) for a,b in zip(points,points[1:])]
             length=sum(segments)
@@ -187,27 +260,42 @@ class Navigator:
                 raise ValueError('one leg exceeds 8 m')
             if pickup_approach and length>min(.17,math.dist(start[:2],goal[:2])+.05):
                 raise ValueError('pickup alignment requires a short local path')
-            if self.keepout is not None and not all(self.keepout.segment_clear(a,b,self.radius)
+            if self.keepout is not None and not all(self.keepout.segment_clear(a,b,keepout_radius)
                                                     for a,b in zip(points,points[1:])):
                 raise ValueError('live path crosses central pickup keepout')
-            body_clear=all(checker.segment_free(a,b) for a,b in zip(points,points[1:]))
+            body_clear = all(checker.segment_free(a,b) and
+                             (raw_grid is None or actual_checker.segment_free(a,b))
+                             for a,b in zip(points,points[1:]))
             recovery=None
             if not body_clear:
                 if start_clear:
                     raise ValueError('live path body overlaps occupied or unknown saved map cells')
-                recovery=contact_path(grid,start,points,self.radius)
+                recovery=contact_path(grid,start,points,radius)
                 if not recovery['initial_wall_overlap'] or not recovery['escaped_initial_overlap']:
                     raise ValueError('live goal path does not escape the initial wall overlap')
             attempt['accepted']=True
             return {'path_length_m':length,'path_xy':points,'timeout_s':leg_timeout(length,self.speed),
                     'saved_map_body_clear':body_clear,'initial_contact_recovery':recovery,
                     'contact_handoff':handoff}
+        def stopped_route(a,b):
+            attempt = {'planner_start': list(a), 'planner_goal': list(b),
+                       'planner': 'static_and_fresh_local_grid'}
+            evidence['planning_attempts'].append(attempt)
+            try:
+                return recovery_checker.plan(a,b),attempt
+            except ValueError as exc:
+                attempt['error'] = str(exc)
+                raise
         if not start_clear:
-            options=contact_handoffs(grid,start,goal,self.radius)
+            options=contact_handoffs(grid,start,goal,radius)
+            previous_handoff = replan_snapshot.get('rejected_handoff') if replan_snapshot else None
+            if previous_handoff:
+                options = sorted(options, key=lambda option: math.dist(option[1][:2],previous_handoff[:2]) < .05)
             for _,candidate,_ in options[:6]:
                 attempt=None
                 try:
-                    tail,attempt=live_points(candidate,goal)
+                    tail,attempt=(stopped_route(candidate,goal) if recovery_checker is not None
+                                  else live_points(candidate,goal))
                     if not all(checker.segment_free(a,b) for a,b in zip(tail,tail[1:])):
                         raise ValueError('handoff path body overlaps occupied or unknown saved map cells')
                     plan=checked(tail,candidate,attempt)
@@ -222,7 +310,14 @@ class Navigator:
                        'no clear automatic departure connection to the recorded goal')
         else:
             try:
-                if math.dist(start[:2],goal[:2])<=.05:
+                if pickup_view_grid is not None:
+                    attempt={'planner': 'straight_pickup_view', 'planner_start':list(start),
+                             'planner_goal':list(goal)}
+                    evidence['planning_attempts'].append(attempt)
+                    points=[start[:2],goal[:2]]
+                elif recovery_checker is not None:
+                    points,attempt=stopped_route(start,goal)
+                elif math.dist(start[:2],goal[:2])<=.05:
                     attempt={'planner_start':list(start),'planner_goal':list(goal)}
                     evidence['planning_attempts'].append(attempt)
                     points=[start[:2],goal[:2]]
@@ -236,7 +331,13 @@ class Navigator:
         plan.update(start_pose=list(start),goal_pose=list(goal),
                     planner_policy=evidence['planner_policy'],
                     planning_attempts=evidence['planning_attempts'],pickup_approach=pickup_approach,
-                    pickup_station=pickup_station)
+                    pickup_station=pickup_station, body_radius_m=radius, central_keepout_radius_m=keepout_radius)
+        if recovery_checker is not None:
+            plan.update(replanned_from_stop=True, local_grid_at=evidence['local_grid_at'])
+        if payload_outer_radius_mm is not None:
+            plan['payload_outer_radius_mm'] = payload_outer_radius_mm
+            if keepout_radius < radius:
+                plan['payload_lowest_overhang_mm'] = payload_lowest_overhang_mm
         return plan
 
     def connect_control(self):
@@ -364,12 +465,12 @@ class Navigator:
         return NavigationExecutor.STOP_BUDGET
 
     def can_try_next_station(self, report, context):
-        if self.planner_mode=='path':
-            return False
         if (report.get('passed') or not report.get('output_released')
                 or time.monotonic()+self.executor_stop_budget()>=context.deadline
                 or any(report.get(key) for key in ('stop_error','release_error','heartbeat_error'))):
             return False
+        if self.planner_mode=='path':
+            return bool(report.get('stationary') and report.get('error') in REPLAN_PATH_ERRORS)
         if report.get('candidate_unreachable'):
             return True
         error=report.get('error')
@@ -378,6 +479,35 @@ class Navigator:
         if report.get('action_terminal_state')==4 and report.get('action_terminal_error'):
             return error==report['action_terminal_error']
         return not error and report.get('action_terminal_state') in (3,4)
+
+    def wait_for_transport_replan(self, report, deadline):
+        """Get a post-stop pose and grid without requiring the original route to clear."""
+        self.replan_snapshot = None
+        now = time.monotonic()
+        until = min(now + 3., deadline - self.executor_stop_budget())
+        if now >= until:
+            return False
+        service = '/suat_navigation_gate/replan_snapshot'
+        try:
+            rospy.wait_for_service(service, timeout=min(1., until-now))
+        except rospy.ROSException:
+            return False
+        snapshot_service = rospy.ServiceProxy(service, Trigger)
+        while time.monotonic() < until and not rospy.is_shutdown():
+            if self.health_check:
+                self.health_check()
+            try:
+                reply = snapshot_service()
+            except rospy.ServiceException:
+                return False
+            if reply.success:
+                snapshot = json.loads(reply.message)
+                if snapshot['grid_at'] > report.get('stop_started_at', 0.):
+                    snapshot['rejected_handoff'] = (report.get('plan') or {}).get('contact_handoff')
+                    self.replan_snapshot = snapshot
+                    return True
+            time.sleep(.1)
+        return False
 
     def execute_leg(self,item,plan,cancel_distance=None,context=None,phase='coarse',
                     xy_tolerance=.08,yaw_tolerance=.12,align_path=False,station_approach=False,
@@ -503,16 +633,28 @@ class Navigator:
         route={}
         completed=False
         parameter='/suat_navigation_gate/route_request'
+        board_terminal_stop = item['name'].split('__',1)[0] == 'Classification_area'
+        loaded = 'payload_outer_radius_mm' in plan
         try:
             io.ready()
+            if loaded:
+                with self.lock:
+                    if not (self.state or {}).get('loaded_footprint_routes'):
+                        raise RuntimeError('navigation gate lacks loaded footprint support')
             io.prepare_heartbeat()
             if io.now()>=motion_end:
                 raise TimeoutError('navigation deadline reached before opening path')
             if self.health_check:
                 self.health_check()
-            rospy.set_param(parameter,dict(points=plan['path_xy'],goal=list(item['pose']),
+            request=dict(points=plan['path_xy'],goal=list(item['pose']),
                 contact_end=(plan['contact_handoff'][:2] if plan['contact_handoff'] else []),
-                xy_tolerance=xy,yaw_tolerance=yaw_tolerance))
+                xy_tolerance=xy,yaw_tolerance=yaw_tolerance,
+                board_terminal_stop=board_terminal_stop)
+            if loaded:
+                request['loaded_radius_m'] = plan['body_radius_m']
+                if 'payload_lowest_overhang_mm' in plan:
+                    request['payload_lowest_overhang_mm'] = plan['payload_lowest_overhang_mm']
+            rospy.set_param(parameter,request)
             with self.lock:
                 self.output_stats=(0,io.now(),0.)
             self.path_transport=io
@@ -522,6 +664,9 @@ class Navigator:
                     raise RuntimeError(result.message)
                 report['output_lease_opened']=True
                 response=json.loads(result.message)
+                if loaded and (response.get('applied_radius_m', 0.) < plan['body_radius_m']
+                               or response.get('central_keepout_radius_m', 0.) < plan['central_keepout_radius_m']):
+                    raise RuntimeError('navigation gate did not apply the loaded footprint')
             finally:
                 rospy.delete_param(parameter)
             if self.health_check:
@@ -552,6 +697,7 @@ class Navigator:
         finally:
             self.path_transport=None
             if report['output_lease_opened']:
+                report['stop_started_at'] = io.now()
                 try:
                     if not io.stop():
                         raise RuntimeError('path stop was not acknowledged')

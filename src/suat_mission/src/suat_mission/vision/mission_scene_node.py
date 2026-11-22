@@ -25,7 +25,7 @@ from suat_mission.manipulation.pickup_geometry import PickupGeometry,GeometryUna
 class SceneNode:
     def __init__(self):
         root=Path(rospy.get_param('~workspace_root'))
-        filename=Path(rospy.get_param('~geometry_file',str(root/'data/calibration/field_20261117/pickup_geometry_active.yaml')))
+        filename=Path(rospy.get_param('~geometry_file'))
         self.geometry=PickupGeometry.load(filename);self.measurement=FieldGraspGeometry(self.geometry)
         self.active={};self.lock=threading.Lock();self.bridge=CvBridge()
         self.frames=threading.Condition()
@@ -83,7 +83,9 @@ class SceneNode:
                 active.get('label',''),active.get('object_id',''))
         if active.get('payload_cup_arm_mm'):
             try:
-                raised = self.measurement.raised_payload_depth(depth,k,active['payload_cup_arm_mm'],active['label'])
+                raised = self.measurement.raised_payload_depth(
+                    depth, k, active['payload_cup_arm_mm'], active['label'],
+                    include_top=active.get('left_payload_view') is True)
                 raised['object_id'] = active['object_id']
             except GeometryUnavailable:
                 pass
@@ -211,7 +213,14 @@ class SceneNode:
                 if obj['occluded_by']:obj['graspable']=False
             placement=self.measurement.placement(image,depth,k,active,objects,floor)
             hand, raised = self.payload_evidence(depth, k, active, tool)
-            if self.publish_scene(color,objects,tool,hand,placement,floor,camera_model,raised_payload=raised):
+            change = None
+            if active.get('phase') == 'hold_view' and active.get('pickup_reference'):
+                try:
+                    change = self.measurement.pickup_change(depth, k, active['pickup_reference'], active['label'])
+                except GeometryUnavailable:
+                    pass
+            if self.publish_scene(color,objects,tool,hand,placement,floor,camera_model,
+                                  raised_payload=raised,pickup_change=change):
                 accepted={o['object_id'] for o in objects if o['support_frames']>=self.target_min_frames}
                 self.overlay.render(color,image,active,diagnostics,accepted,tool,hand,placement,None,floor)
         except Exception as exc:
@@ -220,7 +229,8 @@ class SceneNode:
             if image is not None:
                 self.overlay.render(color,image,active,diagnostics,set(),{},{},None,None,None,str(exc))
 
-    def publish_scene(self,color,objects,tool,hand,placement,floor,camera_model,target_top=None,raised_payload=None):
+    def publish_scene(self,color,objects,tool,hand,placement,floor,camera_model,target_top=None,
+                      raised_payload=None,pickup_change=None):
         stamp=color.header.stamp.to_sec()
         with self.lock:
             if stamp<float(self.active.get('stamp',0.)):return
@@ -231,7 +241,7 @@ class SceneNode:
                 'support_frames':min(3,self.source_frames),'objects':[o for o in objects if o['support_frames']>=self.target_min_frames],
                 'manipulation':{'tool':tool,'gripper':hand,'calibration':calibration,
                     'placement':placement,'floor_z_mm':floor,'camera':camera_model,'target_top':target_top,
-                    'raised_payload':raised_payload}}
+                    'raised_payload':raised_payload,'pickup_change':pickup_change}}
             self.pub.publish(String(data=json.dumps(payload)))
             self.status.publish(String(data=json.dumps({'state':'streaming','stamp':stamp,
                 'instances':len(payload['objects']),'tool':tool.get('state'),

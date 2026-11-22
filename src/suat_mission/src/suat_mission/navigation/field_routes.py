@@ -23,9 +23,10 @@ def validate_route(route, grid, radius=GOAL_PREFILTER_RADIUS_M, radius_for=None)
 
 
 class StaticPlanner:
-    def __init__(self, grid, radius=GOAL_PREFILTER_RADIUS_M, keepout=None):
+    def __init__(self, grid, radius=GOAL_PREFILTER_RADIUS_M, keepout=None, *, extra_clear=None):
         self.grid, self.radius, self.cache = grid, radius, {}
         self.keepout = keepout
+        self.extra_clear = extra_clear
 
     def xy(self, cell):
         g = self.grid
@@ -35,12 +36,16 @@ class StaticPlanner:
         g = self.grid
         return (math.floor((point[0]-g['origin'][0])/g['resolution']), math.floor((point[1]-g['origin'][1])/g['resolution']))
 
+    def footprint_clear(self, x, y, radius):
+        return (goal_is_free(self.grid, x, y, radius)
+                and (self.extra_clear is None or self.extra_clear(x, y, radius)))
+
     def free(self, cell):
         if cell not in self.cache:
             x,y=self.xy(cell)
             # Extra half-diagonal covers travel between adjacent grid centers.
             swept=self.radius+self.grid['resolution']/math.sqrt(2)
-            self.cache[cell]=(goal_is_free(self.grid,x,y,swept)
+            self.cache[cell]=(self.footprint_clear(x,y,swept)
                               and (self.keepout is None or self.keepout.distance((x,y))>swept))
         return self.cache[cell]
 
@@ -48,7 +53,8 @@ class StaticPlanner:
         if self.keepout is not None and not self.keepout.segment_clear(a,b,self.radius):
             return False
         count=max(1,math.ceil(math.hypot(b[0]-a[0],b[1]-a[1])/(self.grid['resolution']/2)))
-        return all(goal_is_free(self.grid,a[0]+(b[0]-a[0])*i/count,a[1]+(b[1]-a[1])*i/count,self.radius) for i in range(count+1))
+        return all(self.footprint_clear(a[0]+(b[0]-a[0])*i/count,
+                                        a[1]+(b[1]-a[1])*i/count,self.radius) for i in range(count+1))
 
     def endpoint_cells(self, pose):
         x,y=self.cell(pose)
@@ -57,7 +63,7 @@ class StaticPlanner:
                 for cell in nearby if self.free(cell) and self.segment_free(pose,self.xy(cell))}
 
     def plan(self, start, goal):
-        if not goal_is_free(self.grid,*start[:2],self.radius) or not goal_is_free(self.grid,*goal[:2],self.radius):
+        if not self.footprint_clear(*start[:2],self.radius) or not self.footprint_clear(*goal[:2],self.radius):
             raise ValueError('start or goal body footprint is blocked')
         if self.segment_free(start,goal):
             return [tuple(start[:2]),tuple(goal[:2])]

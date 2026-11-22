@@ -47,17 +47,20 @@ class PickupGeometry:
             raise GeometryUnavailable('nonfinite pickup geometry: '+name)
         return tuple(float(v) for v in value)
 
-    def check_pose(self, xyz, *, pickup_label=None):
+    def check_pose(self, xyz, *, pickup_label=None, empty_view=False, side_view=False):
         if len(xyz) != 3 or any(not math.isfinite(v) for v in xyz):
             raise GeometryUnavailable('invalid arm pose')
         if self.bounds:
             # The old X minimum was sampled high above single-layer blocks.
             # Forward pickup reach at the requested XYZ is checked by the controller.
-            lower_x = 0. if pickup_label in ORDINARY_BLOCKS else self.bounds[0]
+            lower_x = 0. if empty_view or pickup_label in ORDINARY_BLOCKS else self.bounds[0]
             upper_x = (self.values.get('cake_forward_limit_mm', self.bounds[1])
                        if pickup_label == 'cake' else self.bounds[1])
             limits = (lower_x, upper_x, *self.bounds[2:])
-            if not all(limits[2*i] <= xyz[i] <= limits[2*i+1] for i in range(3)):
+            # The measured X sweep was at Y=0. For the fixed left viewing
+            # pose, use that sweep for radial reach and keep the Y/Z bounds.
+            reach = (math.hypot(*xyz[:2]), *xyz[1:]) if side_view and xyz[0] >= 0 else xyz
+            if not all(limits[2*i] <= reach[i] <= limits[2*i+1] for i in range(3)):
                 raise GeometryUnavailable('arm pose outside measured workspace: '+str(xyz))
         return list(xyz)
 
@@ -87,6 +90,40 @@ class PickupGeometry:
         anchor=detection.surface.get('attachment_point_arm_mm')
         if anchor is not None and len(anchor)==3 and all(math.isfinite(v) for v in anchor):return list(anchor)
         return point
+
+    def cake_view_correction(self, scene, pitch_mm, reference_x_mm):
+        """Estimate the centre stack's forward distance from the nearest row."""
+        tops = []
+        for detection in scene.detections:
+            surface = detection.surface
+            if (detection.label not in ORDINARY_BLOCKS or not isinstance(surface, dict)
+                    or surface.get('geometry_method') != 'rigid_rgbd'
+                    or (surface.get('observed_layer') or {}).get('index_from_zero') != 0):
+                continue
+            try:
+                tops.append(self.point(detection, require_fit=False))
+            except GeometryUnavailable:
+                continue
+        if not tops:
+            return None
+        closest_x = min(p[0] for p in tops)
+        row = sorted((p for p in tops if p[0] - closest_x <= 30.), key=lambda p: p[1])
+        xs = sorted(p[0] for p in row)
+        if len(row) == 3 and all(abs(b[1] - a[1] - pitch_mm) <= 30.
+                                 for a, b in zip(row, row[1:])):
+            stack_x = xs[1] + pitch_mm
+        elif len(row) == 2:
+            a, b = row
+            gap = b[1] - a[1]
+            if (min(abs(gap - pitch_mm), abs(gap - 2*pitch_mm)) > 30.
+                    or a[1] > pitch_mm/2 or b[1] < -pitch_mm/2):
+                return None
+            # The nearer measured top gives a conservative forward correction.
+            stack_x = xs[0] + pitch_mm
+        else:
+            return None
+        return {'row_centers_arm_mm': row, 'estimated_cake_x_mm': stack_x,
+                'requested_forward_mm': max(0., stack_x - reference_x_mm)}
 
     def contact(self, detection):
         return self.check_pose(self.contact_target(detection), pickup_label=detection.label)

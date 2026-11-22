@@ -71,11 +71,12 @@ class ArmSession:
     """Serial backend retained across all empty and loaded arm motions."""
     READ_ONLY = frozenset(('P2234', 'P2231', 'P2200', 'M2200', 'M2221', 'M2222'))
 
-    def __init__(self, run_dir, feed=1000.):
+    def __init__(self, run_dir, feed=1000., *, serial_device=None):
         self.run = Path(run_dir)
         self.feed = feed
         self.correction_tolerance_mm=5.
         self.port = None
+        self.serial_device = serial_device
         self.paused = False
         self.pump_may_be_on = False
         self.startup_pump_unread = False
@@ -208,11 +209,18 @@ class ArmSession:
                 self.initialized = True
 
     def _open_port(self, check):
-        source = Path('/home/spark/spark_noetic/src/spark_driver/arm/uArm/swiftpro/src/swiftpro_write_node.cpp')
-        ports = re.findall(r'_serial\.setPort\("([^"\n]+)"\)', source.read_text())
-        if len(ports) != 1 or not shutil.which('fuser'):
-            raise RuntimeError('cannot identify the existing arm serial port')
-        self.port = ports[0]
+        if not shutil.which('fuser'):
+            raise RuntimeError('cannot verify exclusive access to the arm serial port')
+        if self.serial_device:
+            self.port = str(self.serial_device)
+        else:
+            source = Path('/home/spark/spark_noetic/src/spark_driver/arm/uArm/swiftpro/src/swiftpro_write_node.cpp')
+            ports = re.findall(r'_serial\.setPort\("([^"\n]+)"\)', source.read_text())
+            if len(ports) != 1:
+                raise RuntimeError('cannot identify the existing arm serial port')
+            self.port = ports[0]
+        if not Path(self.port).is_char_device():
+            raise RuntimeError('arm controller serial device unavailable: ' + self.port)
         self._claim_port()
         check()
         state = self.master.getSystemState(rospy.get_name())[2]

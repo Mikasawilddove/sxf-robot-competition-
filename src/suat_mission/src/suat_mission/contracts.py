@@ -12,6 +12,7 @@ class Outcome(str, Enum):
     TIMEOUT = 'timeout'
     NOT_ACQUIRED = 'not_acquired'
     UNREACHABLE = 'unreachable'
+    RELEASED_UNCONFIRMED = 'released_unconfirmed'
 
 
 @dataclass(frozen=True)

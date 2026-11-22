@@ -176,7 +176,30 @@ class FieldGraspGeometry:
                                 expected_top_z_mm=expected,require_fit=False)
         return {key:surface[key] for key in ('plane_normal_arm','plane_offset_arm_mm','support_pixels')}
 
-    def raised_payload_depth(self, depth, k, cup_arm_mm, label):
+    def pickup_change(self, depth, k, reference, label):
+        """Compare the locked pre-grasp top with a fresh image of the stopped scene."""
+        polygon = np.asarray(reference['polygon_px'], dtype=np.int32)
+        if (reference['image_size'] != [depth.shape[1], depth.shape[0]]
+                or polygon.ndim != 2 or polygon.shape[1] != 2 or len(polygon) < 3):
+            raise GeometryUnavailable('pickup reference does not match this image')
+        mask = np.zeros(depth.shape, dtype=np.uint8)
+        cv2.fillPoly(mask, [polygon], 1)
+        mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
+        y, x = np.nonzero(mask)
+        sample = depth[y, x]
+        scale = self.geometry.values['camera_to_arm_mm'][2]
+        z = sample * (scale[0] * (x-k[0,2])/k[0,0] + scale[1] * (y-k[1,2])/k[1,1] + scale[2]) + scale[3]
+        valid = np.isfinite(sample) & (sample > 0)
+        lower_mm = float(self.geometry.values.get('object_height_mm', {}).get(label, 100.)) * .4
+        tolerance = float(self.geometry.values.get('height_tolerance_mm', 12.))
+        lower = int(np.count_nonzero(valid & (z <= reference['top_z_mm'] - lower_mm)))
+        same = int(np.count_nonzero(valid & (abs(z - reference['top_z_mm']) <= tolerance)))
+        required = max(30, math.ceil(len(sample)*.55))
+        status = 'vacated' if lower >= required else 'unchanged' if same >= required else 'unknown'
+        return {'object_id':reference['object_id'], 'state':status, 'lower_pixels':lower,
+                'same_height_pixels':same, 'polygon_pixels':len(sample)}
+
+    def raised_payload_depth(self, depth, k, cup_arm_mm, label, *, include_top=False):
         """Use the measured depth of the payload below the cup, including tilted blocks."""
         values = self.geometry.values
         width = float(values.get('object_width_mm', {}).get(label, 100.))
@@ -189,8 +212,9 @@ class FieldGraspGeometry:
         arm = (self.camera_points(depth,k,2)-self.b) @ np.linalg.inv(self.a).T
         relative = arm-cup
         mask = np.zeros(raw.shape,np.uint8)
+        top_limit = gap * .5 if include_top else -gap
         mask[valid] = ((abs(relative[:,0])<=radius)&(abs(relative[:,1])<=radius)
-                       &(relative[:,2]<=-gap)&(relative[:,2]>=-height-gap))
+                       &(relative[:,2]<=top_limit)&(relative[:,2]>=-height-gap))
         connected = cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
         count, ids, stats, _ = cv2.connectedComponentsWithStats(connected,8)
         for component in sorted(range(1,count),key=lambda i:-stats[i,cv2.CC_STAT_AREA]):
@@ -198,6 +222,8 @@ class FieldGraspGeometry:
             if len(cluster)<int(values.get('gripper_min_rays',30)):
                 continue
             lo,hi = np.percentile(cluster,[5.,95.],axis=0)
+            # The left view can see the large top without seeing two side
+            # faces. XY extent still excludes the cup and narrow arm parts.
             if np.any((hi-lo)[:2]<width*.4):
                 continue
             center = np.median(cluster,axis=0)
@@ -217,7 +243,8 @@ class FieldGraspGeometry:
         camera=self.camera_points(depth,k)
         valid=np.isfinite(depth)&(depth>0)
         arm=np.zeros((*depth.shape,3),float);arm[valid]=(camera-self.b)@np.linalg.inv(self.a).T
-        mask[(~valid)|(abs(arm[:,:,2]-floor)>12.)]=0
+        floor_visible=valid & (abs(arm[:,:,2]-floor)<=12.)
+        mask[~floor_visible]=0
         contours=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[-2]
         if not contours:return None
         contour=max(contours,key=cv2.contourArea)
@@ -235,7 +262,10 @@ class FieldGraspGeometry:
                         cam=self.a@np.array([x+dx,y+dy,floor])+self.b
                         if cam[2]<=0:covered=False;break
                         u=int(round(k[0,0]*cam[0]/cam[2]+k[0,2]));v=int(round(k[1,1]*cam[1]/cam[2]+k[1,2]))
-                        if not (0<=u<mask.shape[1] and 0<=v<mask.shape[0] and mask[v,u]):covered=False;break
+                        # Red identifies the zone outline. Its printed graphics
+                        # are also valid support if depth shows the same floor.
+                        if not (0<=u<mask.shape[1] and 0<=v<mask.shape[0] and floor_visible[v,u]):
+                            covered=False;break
                     if not covered:break
                 if not covered:continue
                 occupied=False
