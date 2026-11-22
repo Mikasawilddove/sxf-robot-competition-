@@ -276,5 +276,34 @@ class FieldGraspGeometry:
                     if point and math.hypot(point[0]-x,point[1]-y)<margin+other_margin:occupied=True;break
                 if not occupied:options.append([float(x),float(y)])
         options.sort(key=lambda p:math.hypot(p[0]-200.,p[1]))
+        visible_tops=[]
+        minimum_fraction=float(active.get('collection_complete_top_fraction',
+            self.geometry.values.get('collection_complete_top_fraction',.85)))
+        for obj in objects:
+            if obj.get('object_id')==active.get('object_id'):
+                continue
+            surface=obj.get('surface') or {}
+            point=surface.get('arm_xyz_mm')
+            top=surface.get('support_polygon_arm_mm')
+            normal=surface.get('plane_normal_arm',surface.get('normal_arm'))
+            if (not isinstance(point,(list,tuple)) or len(point)!=3
+                    or not isinstance(top,(list,tuple)) or len(top)<3
+                    or not isinstance(normal,(list,tuple)) or len(normal)!=3):
+                continue
+            values=[*point,*normal,*(value for vertex in top for value in vertex[:2])]
+            if not all(type(value) in (int,float) and math.isfinite(value) for value in values):
+                continue
+            polygon_top=np.asarray(top,dtype=np.float32)[:,:2]
+            width=float(widths.get(obj.get('label'),100.))
+            area=abs(float(cv2.contourArea(polygon_top.reshape(-1,1,2))))
+            nz=min(1.,max(-1.,abs(float(normal[2]))))
+            visible_tops.append({
+                'object_id':obj['object_id'],'label':obj.get('label',''),
+                'center_mm':[float(point[0]),float(point[1])],
+                'polygon_mm':polygon_top.tolist(),'z_mm':float(point[2]),
+                'tilt_rad':float(math.acos(nz)),
+                'complete':area>=width*width*minimum_fraction,
+                'visible_fraction':area/(width*width)})
         return {'zone':zone,'support_z_mm':floor,'polygon_arm_mm':polygon.tolist(),
-                'candidates_arm_mm':options,'source':'observed_red_floor_surface'}
+                'candidates_arm_mm':options,'visible_tops':visible_tops,
+                'source':'observed_red_floor_surface_and_measured_tops'}

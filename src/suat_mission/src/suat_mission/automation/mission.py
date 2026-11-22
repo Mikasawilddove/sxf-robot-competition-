@@ -24,6 +24,10 @@ class TransportClearanceUnavailable(MissionError):
     pass
 
 
+class PlacementUnavailable(MissionError):
+    pass
+
+
 class ActionFailure(MissionError):
     def __init__(self, result):
         self.result = result
@@ -34,6 +38,9 @@ class ActionFailure(MissionError):
 class MissionConfig:
     zones: Sequence[str] = ("B", "C", "D")
     sorting_points: Sequence[str] = ("Sorting_W",)
+    cake_sorting_points: Sequence[str] = ()
+    board_fallback_zone: str = 'D'
+    max_board_read_cycles: int = 2
     board_votes: int = 3
     board_threshold: float = 0.6
     board_axis: str = 'x'
@@ -48,10 +55,11 @@ class MissionConfig:
     observation_max_age: float = 2.0
     mission_scope: str = 'full'
     max_pick_retries: int = 1
-    cake_view_alignment: bool = False
+    max_base_alignments: int = 0
     finish_margin_seconds: float = 0.0
     initial_cycle_budget_seconds: float = 120.0  # Initial estimate, not measured evidence.
-    allow_cake_degradation: bool = True
+    allow_cake_degradation: bool = False
+    max_cake_search_cycles: int = 2
 
 
 @dataclass
@@ -59,6 +67,7 @@ class MissionReport:
     run_id: str = ''
     status: str = "not_started"
     delivered: Dict[str, int] = field(default_factory=lambda: {k: 0 for k in ("cake",) + OBJECTS})
+    release_attempts: Dict[str, int] = field(default_factory=lambda: {k: 0 for k in ("cake",) + OBJECTS})
     board: Dict[str, str] = field(default_factory=dict)
     board_evidence: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
@@ -72,6 +81,7 @@ class MissionReport:
     handling_seconds: list = field(default_factory=list)
     phase: str = 'prepare'
     pickup_station: str = ''
+    execution_completed: bool = False
 
 
 class Mission:
@@ -134,23 +144,35 @@ class Mission:
         if object_id:
             wait_for_payload = getattr(self.robot, 'wait_for_transport_replan', None)
             wait = None if not callable(wait_for_payload) else lambda until: wait_for_payload(object_id, until)
-        for attempt in range(3):
+        attempt = 0
+        last_failure = None
+        while self.clock() < deadline:
             try:
                 self._nav(station, object_id=object_id, navigation_deadline=deadline)
                 return
             except ActionFailure as exc:
+                last_failure = exc
                 if exc.result.outcome != Outcome.UNREACHABLE:
                     raise
                 read_here = getattr(self.robot, 'can_read_board_at_stopped_pose', None)
                 if board and callable(read_here) and read_here():
                     self._event('board_read_from_stopped_pose:' + station)
                     return
-                if attempt == 2 or not callable(wait) or self.clock() >= deadline:
+                if not callable(wait) or self.clock() >= deadline:
                     raise
-                self._event('navigation_wait_stopped_snapshot:' + station)
+                if attempt >= 1:
+                    self._event('navigation_switch_station_after_retry:' + station)
+                    raise
+                attempt += 1
+                self._event('navigation_wait_stopped_snapshot:{}:{}'.format(station,attempt))
                 if not wait(deadline):
                     raise
-                self._event('navigation_replan_from_stop:' + station)
+                self._event('navigation_replan_from_stop:{}:{}'.format(station,attempt))
+        if last_failure is not None:
+            self._event('navigation_station_window_exhausted:' + station)
+            raise last_failure
+        self._check()
+        raise MissionDeadlineReached('competition deadline reached while navigating to ' + station)
 
     def _read_board(self, *, single_visit=False):
         station_selector = getattr(self.robot, 'board_stations', None)
@@ -166,11 +188,11 @@ class Mission:
             try:
                 self._navigate_with_replan(station, navigation_deadline, board=True)
             except ActionFailure as exc:
-                if exc.result.outcome != Outcome.UNREACHABLE:
-                    raise
-                attempts.append({'station': station, 'status': 'unreachable'})
+                attempts.append({'station': station, 'status': exc.result.outcome.value,
+                                 'evidence': exc.result.evidence})
                 self.report.board_evidence = {'station_attempts': attempts}
-                self._event('board_station_unreachable:' + station)
+                self._event('board_station_continue:{}:{}'.format(
+                    station, exc.result.outcome.value))
                 continue
             self.report.phase = 'read_board'
             if callable(getattr(self.robot, 'prepare_observation', None)):
@@ -178,7 +200,19 @@ class Mission:
             self._check()
             if callable(reader):
                 args = {'station': station} if callable(station_selector) else {}
-                decision = reader(run_id=self.report.run_id, **args)
+                try:
+                    decision = reader(run_id=self.report.run_id, **args)
+                except MissionError:
+                    raise
+                except Exception as exc:
+                    reason = '{}:{}'.format(type(exc).__name__, exc)
+                    attempts.append({'station': station, 'status': 'read_error',
+                                     'evidence': reason})
+                    self.report.board_evidence = {'station_attempts': attempts}
+                    self._event('board_station_continue:{}:read_error'.format(station))
+                    if single_visit:
+                        break
+                    continue
                 self._check()
                 attempts.append({'station': station, 'status': decision.reason})
                 self.report.board_evidence = dict(decision.evidence, station=station, station_attempts=attempts)
@@ -190,10 +224,14 @@ class Mission:
             else:
                 frames = self.robot.read_board_frames()
                 self._check()
-                mapping = dict(vote_board(frames, self.config.zones, self.config.board_votes,
-                                          self.config.board_threshold, axis=self.config.board_axis,
-                                          reverse=self.config.board_reverse))
-                rejection = None
+                try:
+                    mapping = dict(vote_board(frames, self.config.zones, self.config.board_votes,
+                                              self.config.board_threshold, axis=self.config.board_axis,
+                                              reverse=self.config.board_reverse))
+                except ValueError as exc:
+                    mapping, rejection = {}, 'board_not_read: ' + str(exc)
+                else:
+                    rejection = None
             if rejection is None and (set(mapping) != set(OBJECTS) or set(mapping.values()) != {'B','C','D'}):
                 rejection = 'incomplete_mapping'
             if rejection is not None:
@@ -208,14 +246,22 @@ class Mission:
         return False
 
     def _transport(self, zone, object_id):
-        deadline = NavigationBudget(self.config.navigation_timeout).deadline(self.clock(), self.end_time)
         self.report.phase = 'transport_to_zone'
-        try:
-            self._navigate_with_replan('Collection_' + zone, deadline, object_id=object_id)
-        except ActionFailure as exc:
-            if exc.result.outcome != Outcome.UNREACHABLE:
-                raise
-            raise TransportClearanceUnavailable('no safe route to ' + zone + ' after replanning; payload retained') from exc
+        cycle = 0
+        while self.clock() < self.end_time:
+            deadline = NavigationBudget(self.config.navigation_timeout).deadline(self.clock(), self.end_time)
+            try:
+                self._navigate_with_replan('Collection_' + zone, deadline, object_id=object_id)
+                return
+            except ActionFailure as exc:
+                if exc.result.outcome != Outcome.UNREACHABLE:
+                    raise
+                cycle += 1
+                self._event('transport_continue:{}:{}:{}'.format(
+                    zone, cycle, exc.result.outcome.value))
+                self._check()
+                time.sleep(min(.25, max(0., self.end_time-self.clock())))
+        raise MissionDeadlineReached('competition deadline reached while transporting to ' + zone)
 
     def _navigate_to_pickup(self, waypoint, navigation_deadline):
         self.report.phase = 'navigate_to_pickup'
@@ -223,23 +269,25 @@ class Mission:
             self._navigate_with_replan(waypoint, navigation_deadline)
             return navigation_deadline
         except ActionFailure as exc:
-            if exc.result.outcome != Outcome.UNREACHABLE:
-                raise
-            self._event('pickup_station_unreachable:' + waypoint)
+            self._event('pickup_station_continue:{}:{}'.format(
+                waypoint, exc.result.outcome.value))
             return None
 
     def _find_any(self, labels):
         self.pickup_candidates = ()
-        stations = list(self.config.sorting_points)
+        stations = list(self.config.cake_sorting_points or self.config.sorting_points) \
+            if labels == {'cake'} else list(self.config.sorting_points)
         if self.retry_after_station in stations:
             index = stations.index(self.retry_after_station) + 1
             stations = stations[index:] + stations[:index]
         self.retry_after_station = None
-        navigation_deadline = NavigationBudget(self.config.navigation_timeout).deadline(self.clock(), self.end_time)
-        align = getattr(self.robot, 'align_cake_view', None)
-        align_cake = labels == {'cake'} and self.config.cake_view_alignment and callable(align)
-        keep_observing = align_cake and self.config.mission_scope == 'cake-only'
+        align = getattr(self.robot, 'align_pickup_view', None)
+        if not callable(align):
+            align = getattr(self.robot, 'align_cake_view', None)
+        max_corrections = self.config.max_base_alignments if callable(align) else 0
         for waypoint in stations:
+            navigation_deadline = NavigationBudget(self.config.navigation_timeout).deadline(self.clock(), self.end_time)
+            corrections = max_corrections
             if self.clock() >= navigation_deadline:
                 self._event('pickup_station_budget_exhausted')
                 break
@@ -258,28 +306,21 @@ class Mission:
                 except TimeoutError as exc:
                     self._check()
                     self._event('pickup_observation_timeout:' + waypoint + ':' + str(exc))
-                    if keep_observing:
-                        continue
                     break
                 if candidates:
                     self.pickup_candidates = candidates
                     return candidates[0]
                 self._check()
                 self._event('pickup_station_no_target:' + waypoint)
-                if not align_cake:
+                if corrections <= 0 or self.clock() >= navigation_deadline:
                     break
+                corrections -= 1
                 self.report.phase = 'align_pickup_view'
                 try:
-                    deadline = self.end_time if keep_observing else navigation_deadline
-                    if self.clock() >= deadline:
-                        break
-                    self._action('navigate', align, waypoint, navigation_deadline=deadline)
+                    self._action('navigate', align, waypoint, navigation_deadline=navigation_deadline)
                 except ActionFailure as exc:
-                    if exc.result.outcome != Outcome.UNREACHABLE:
-                        raise
-                    self._event('pickup_view_unavailable:' + waypoint + ':' + exc.result.evidence)
-                    if keep_observing:
-                        continue
+                    self._event('pickup_view_continue:{}:{}:{}'.format(
+                        waypoint, exc.result.outcome.value, exc.result.evidence))
                     break
                 self._event('pickup_view_adjusted:' + waypoint)
         return None
@@ -325,7 +366,13 @@ class Mission:
         self.pickup_candidates = ()
         handling_started = self.clock()
         self.report.phase = 'pick_and_verify_hold'
-        for candidate in (target, *alternatives):
+        held_state = ObjectState.HELD_CONFIRMED
+        candidates = [target, *alternatives]
+        candidate_index = 0
+        alignment_attempts = 0
+        picked = False
+        while candidate_index < len(candidates):
+            candidate = candidates[candidate_index]
             self._check()
             self.world.reserve(candidate.object_id)
             self.attempts[candidate.object_id] = self.attempts.get(candidate.object_id, 0)+1
@@ -333,9 +380,14 @@ class Mission:
             try:
                 result = self._action('pick', self.robot.pick, candidate, label, object_id=candidate.object_id)
             except ActionFailure as exc:
-                if exc.result.outcome not in (Outcome.NOT_ACQUIRED, Outcome.UNREACHABLE):
-                    self.world.uncertain(candidate.object_id, str(exc))
-                    raise
+                if exc.result.outcome == Outcome.ACQUIRED_UNCONFIRMED:
+                    target = candidate
+                    result = exc.result
+                    held_state = ObjectState.HELD_UNCERTAIN
+                    self.world.uncertain(candidate.object_id, exc.result.evidence)
+                    self._event('continue:holding_unconfirmed:' + candidate.object_id)
+                    picked = True
+                    break
                 exhausted = self.attempts[candidate.object_id] > self.config.max_pick_retries
                 self.world.release_empty(candidate.object_id, exc.result.evidence, blocked=exhausted)
                 if exhausted:
@@ -344,33 +396,98 @@ class Mission:
                 self._event(('skip:' if exhausted else 'reobserve:')+candidate.object_id)
                 if exc.result.outcome == Outcome.NOT_ACQUIRED:
                     return False
+                needs_alignment = (
+                    exc.result.outcome == Outcome.UNREACHABLE
+                    and exc.result.evidence.startswith('pickup base adjustment required:')
+                )
+                align = getattr(self.robot, 'align_pickup_view', None)
+                if not callable(align):
+                    align = getattr(self.robot, 'align_cake_view', None)
+                if (needs_alignment and callable(align)
+                        and alignment_attempts < self.config.max_base_alignments
+                        and self.report.pickup_station):
+                    alignment_attempts += 1
+                    self.report.phase = 'align_visible_pickup'
+                    navigation_deadline = NavigationBudget(
+                        self.config.navigation_timeout).deadline(self.clock(), self.end_time)
+                    try:
+                        self._action(
+                            'navigate', align, self.report.pickup_station,
+                            navigation_deadline=navigation_deadline,
+                        )
+                    except ActionFailure as align_failure:
+                        self._event('pickup_view_continue:{}:{}:{}'.format(
+                            self.report.pickup_station,
+                            align_failure.result.outcome.value,
+                            align_failure.result.evidence,
+                        ))
+                    else:
+                        if callable(getattr(self.robot, 'prepare_observation', None)):
+                            self.robot.prepare_observation('objects')
+                        fresh = self._observe_pickup({label})
+                        if fresh:
+                            candidates = list(fresh)
+                            candidate_index = 0
+                            self._event(
+                                'pickup_view_adjusted_for_visible_target:'
+                                + self.report.pickup_station
+                            )
+                            continue
             except Exception as exc:
                 self.world.uncertain(candidate.object_id, str(exc))
                 raise
             else:
                 target = candidate
+                picked = True
                 break
-        else:
+            candidate_index += 1
+        if not picked:
             self.retry_after_station = self.report.pickup_station
             return False
         try:
-            self.world.transition(target.object_id, ObjectState.RESERVED, ObjectState.HELD_CONFIRMED,
-                                  result.evidence)
+            if held_state == ObjectState.HELD_CONFIRMED:
+                self.world.transition(target.object_id, ObjectState.RESERVED, held_state,
+                                      result.evidence)
             self._transport(zone, target.object_id)
             self._check()
             self.report.phase = 'place_and_verify_landing'
             self._event("drop:" + label + ":" + zone)
-            try:
-                result = self._action('place', self.robot.drop, zone, label, object_id=target.object_id)
-            except ActionFailure as exc:
-                if exc.result.outcome != Outcome.RELEASED_UNCONFIRMED:
-                    raise
-                result = exc.result
+            # Retry only before the pump has been released.
+            for attempt in range(2):
+                try:
+                    result = self._action('place', self.robot.drop, zone, label,
+                                          object_id=target.object_id)
+                except ActionFailure as exc:
+                    if exc.result.outcome == Outcome.RELEASED_UNCONFIRMED:
+                        result = exc.result
+                        break
+                    if exc.result.outcome != Outcome.UNREACHABLE:
+                        raise
+                    if not attempt:
+                        self._event('retry:placement_observation:' + zone)
+                    continue
+                break
+            else:
+                fallback = getattr(self.robot, 'drop_center', None)
+                if not callable(fallback):
+                    raise PlacementUnavailable('no usable placement at ' + zone + ' after two attempts')
+                self._event('placement_center_fallback:' + zone)
+                try:
+                    result = self._action('place', fallback, zone, label, object_id=target.object_id)
+                except ActionFailure as exc:
+                    if exc.result.outcome != Outcome.RELEASED_UNCONFIRMED:
+                        if exc.result.outcome == Outcome.UNREACHABLE:
+                            raise PlacementUnavailable(exc.result.evidence) from exc
+                        raise
+                    result = exc.result
         except Exception as exc:
             self.world.uncertain(target.object_id, str(exc))
             raise
         confirmed = result.outcome == Outcome.CONFIRMED
-        self.world.transition(target.object_id, ObjectState.HELD_CONFIRMED,
+        released = result.outcome in (Outcome.CONFIRMED, Outcome.RELEASED_UNCONFIRMED)
+        if released:
+            self.report.release_attempts[label] += 1
+        self.world.transition(target.object_id, held_state,
                               ObjectState.PLACED_CONFIRMED if confirmed else ObjectState.BLOCKED,
                               result.evidence, zone if confirmed else '')
         if confirmed:
@@ -387,7 +504,10 @@ class Mission:
         finished = self.clock()
         self.report.handling_seconds.append(finished - handling_started)
         self.report.cycle_seconds.append(finished - began)
-        return confirmed
+        # A completed pump-off release advances the timed mission even when the
+        # camera cannot score the landing.  The delivered counter remains tied
+        # to independent landing evidence.
+        return released
 
     def run(self):
         if self.report.status != "not_started":
@@ -407,6 +527,11 @@ class Mission:
                    for label, value in self.config.target_thresholds.items()):
                 raise ValueError("invalid per-class target threshold")
             if (type(self.config.max_pick_retries) is not int or self.config.max_pick_retries < 0
+                    or type(self.config.max_cake_search_cycles) is not int
+                    or self.config.max_cake_search_cycles < 1
+                    or type(self.config.max_board_read_cycles) is not int
+                    or self.config.max_board_read_cycles < 1
+                    or self.config.board_fallback_zone not in ('B', 'C', 'D')
                     or not math.isfinite(self.config.finish_margin_seconds) or self.config.finish_margin_seconds < 0
                     or not math.isfinite(self.config.initial_cycle_budget_seconds)
                     or self.config.initial_cycle_budget_seconds <= 0):
@@ -415,57 +540,77 @@ class Mission:
             if hasattr(self.robot, 'set_deadline'):
                 self.robot.set_deadline(self.end_time)
             self._check()
-            board_ready = self._read_board(single_visit=scope.name == 'cake-only')
+            board_ready = self._read_board()
+            board_read_cycles = 1
             if not board_ready:
                 self.report.degraded = True
                 self._event('continue:cake_destination_is_A')
             cake_delivered = False
-            for attempt in range(self.config.max_pick_retries+1):
-                cake = self._find_any({'cake'}) if scope.name == 'cake-only' else None
-                if scope.name == 'cake-only' and cake is None:
-                    self.report.skipped.append({'label':'cake','reason':'no graspable cake after pickup views'})
+            cake_degraded = False
+            cake_search_cycle = 0
+            while not cake_delivered:
+                self._check()
+                cake = self._find_any({'cake'})
+                if cake is None:
+                    cake_search_cycle += 1
+                    self._event('retry:cake_not_visible_or_graspable:' + str(cake_search_cycle))
+                else:
+                    cake_delivered = self._deliver('cake', 'A', target=cake)
+                    if not cake_delivered:
+                        cake_search_cycle += 1
+                if (not cake_delivered and self.config.allow_cake_degradation
+                        and cake_search_cycle >= self.config.max_cake_search_cycles
+                        and self._empty_confirmed()):
+                    cake_degraded = True
+                    self.report.degraded = True
+                    self._event('continue:cake_unavailable_hand_confirmed_empty')
                     break
-                if self._deliver('cake', 'A', target=cake):
-                    cake_delivered = True
-                    break
-            if not cake_delivered and scope.name != 'cake-only':
-                if not self.config.allow_cake_degradation or not self._empty_confirmed():
-                    raise MissionError('cake failed; empty-hand continuation is not established')
-                self.report.degraded = True
-                self._event('degraded:cake_not_delivered')
-            if scope.regular_labels and not board_ready:
+            while (scope.regular_labels and not board_ready
+                   and board_read_cycles < self.config.max_board_read_cycles):
+                self._check()
                 board_ready = self._read_board()
+                board_read_cycles += 1
                 if not board_ready:
-                    self.report.skipped.extend({'label':label,'reason':'classification mapping unavailable'}
-                                               for label in scope.regular_labels)
-            rescanned = False
+                    self._event('retry:classification_mapping_unavailable')
+            if scope.regular_labels and not board_ready:
+                fallback = self.config.board_fallback_zone
+                self.report.board = {label: fallback for label in OBJECTS}
+                self.report.board_evidence = dict(
+                    self.report.board_evidence,
+                    fallback='all_ordinary_to_' + fallback,
+                    board_read_cycles=board_read_cycles)
+                self.report.degraded = True
+                board_ready = True
+                self._event('continue:board_unavailable_all_ordinary_to_' + fallback)
             while scope.regular_labels and board_ready:
                 self._check()
                 labels = {label for label in scope.regular_labels
-                          if self.report.delivered[label] < self.config.each_count}
+                          if self.report.release_attempts[label] < self.config.each_count}
                 if not labels:
                     break
                 began = self.clock()
                 target = self._find_any(labels)
                 if target is None:
-                    if not rescanned and self._handling_fits():
-                        rescanned = True
-                        self._event('pickup_rescan:no_candidate_in_first_pass')
-                        continue
-                    self._event('finish:no_remaining_feasible_target')
-                    break
-                rescanned = False
-                if not self._handling_fits():
-                    self._event('finish:no_handling_time_at_pickup')
-                    break
+                    self._event('retry:no_remaining_visible_graspable_target')
+                    continue
                 self._deliver(target.label, self.report.board[target.label], target=target, cycle_started=began)
-            self.report.status = ('completed' if cake_delivered and (board_ready or not scope.regular_labels) and all(
-                self.report.delivered[label] == self.config.each_count for label in scope.regular_labels) else 'partial')
+            regular_complete = (board_ready and all(
+                self.report.delivered[label] == self.config.each_count
+                for label in scope.regular_labels))
+            self.report.status = ('completed' if cake_delivered and regular_complete else 'partial')
+            self.report.execution_completed = bool(cake_delivered and all(
+                self.report.release_attempts[label] == self.config.each_count for label in scope.regular_labels))
+            if cake_degraded and regular_complete:
+                self.report.error = 'cake unavailable; nine ordinary blocks completed'
             self.report.phase = 'finished'
         except TransportClearanceUnavailable as exc:
             self.report.status = 'partial'
             self.report.error = str(exc)
             self._event('finish:transport_waiting_clearance')
+        except PlacementUnavailable as exc:
+            self.report.status = 'partial'
+            self.report.error = str(exc)
+            self._event('finish:placement_unavailable')
         except MissionDeadlineReached as exc:
             self.report.status = 'partial'
             self.report.error = str(exc)

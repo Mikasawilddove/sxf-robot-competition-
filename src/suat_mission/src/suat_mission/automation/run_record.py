@@ -38,7 +38,7 @@ class RunRecorder:
     def __init__(self, root, run_id, scope, topics, metadata=None, clock=time.monotonic):
         if not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', run_id):
             raise ValueError('invalid run directory ID')
-        if scope not in ('cake-only', 'full'):
+        if scope != 'full':
             raise ValueError('invalid recording scope')
         self.topics = validate_topics(topics)
         self.clock = clock
@@ -121,10 +121,12 @@ class RunRecorder:
                 raise ValueError('result run_id does not match the prepared record')
             now = self.clock()
             result = dict(schema=1, record_kind='automatic_runtime', run_id=self.meta['run_id'],
-                          scope=self.meta['scope'], execution=report.get('status', 'unknown'),
+                          scope=self.meta['scope'], execution=('completed' if report.get('execution_completed')
+                                                              else report.get('status', 'unknown')),
                           acceptance='not_evaluated', validation_type=self.meta.get('data_origin'),
                           exit_reason=report.get('error') or report.get('status', 'unknown'),
-                          delivered_confirmed=report.get('delivered'), report=dict(report),
+                          delivered_confirmed=report.get('delivered'), release_attempts=report.get('release_attempts'),
+                          report=dict(report),
                           manual_intervention=bool(self.interventions), interventions=list(self.interventions),
                           duration_monotonic_s=None if self.started_at is None else now - self.started_at,
                           physical_motion_observed=None, base_stationary_confirmed_at=None,

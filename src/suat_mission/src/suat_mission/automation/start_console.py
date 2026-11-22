@@ -4,8 +4,8 @@ import threading
 
 class SingleEnterConsole:
     def __init__(self, scope):
-        if scope not in ('cake-only', 'full'):
-            raise ValueError('invalid mission scope')
+        if scope != 'full':
+            raise ValueError('only the full mission can be started')
         self.scope = scope
         self.state = {}
         self.used = False

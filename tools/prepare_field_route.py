@@ -22,7 +22,7 @@ from suat_mission.navigation.stations import read_json
 def coverage_report(root, grid, configuration_file, candidates=None):
     import yaml
     configs = root/'src/suat_mission/config'
-    configuration_file = configuration_file or configs/'mission.yaml'
+    configuration_file = configuration_file or configs/'mission_full.yaml'
     config = yaml.safe_load(configuration_file.read_text(encoding='utf-8'))
     nav_config = yaml.safe_load((configs/'navigation_test.yaml').read_text(encoding='utf-8'))
     stations = mission_stations(root,config,grid)

@@ -162,3 +162,18 @@ def blocked_footprint_cell(grid, x, y, radius, *, outside_blocks=True):
                 return {'index': [col, row], 'value': value,
                         'cell_center_xy': [ox+(col+.5)*resolution, oy+(row+.5)*resolution]}
     return None
+
+
+def first_path_block(grid, path, radius, *, skip_current=False):
+    """Return the first future footprint block and an optional current overlap."""
+    current_overlap = None
+    for index, point in enumerate(path):
+        cell = blocked_footprint_cell(grid, *point[:2], radius)
+        if cell is None:
+            continue
+        cell['_point'] = tuple(point)
+        if skip_current and index == 0:
+            current_overlap = cell
+            continue
+        return cell, current_overlap
+    return None, current_overlap

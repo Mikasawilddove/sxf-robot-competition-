@@ -1,12 +1,16 @@
 """Measured serial manipulation connected to the competition scene stream."""
 import json
 import math
+from dataclasses import asdict, replace
 from pathlib import Path
 import time
 
 from suat_mission.contracts import ActionResult, Outcome
 from suat_mission.manipulation.arm_path import FEED_FAST
 from suat_mission.manipulation.pickup_geometry import PickupGeometry, GeometryUnavailable
+from suat_mission.manipulation.placement_modes import (
+    Limits, NoSite, Payload, Top, flat, inside, overlap_area, square, stack,
+)
 from suat_mission.navigation.map_identity import validate_map_identity
 from suat_mission.navigation.navigation_map import load_binding
 from suat_mission.navigation.board_stations import board_station_candidates
@@ -42,7 +46,7 @@ def resolve_serial_config(config, root):
         result['board_station_records_file'] = str(station_file)
         result['board_station_candidates'] = board_station_candidates(
             points['Classification_area'], binding, records,
-            forward_4cm=result.get('board_forward_4cm') is True)
+            forward_4cm=True)[:1]
     board = resource(root, result.get('board_geometry_file',
         'data/calibration/board_view_candidates/classification_arrival_20261115_03_v1.json'))
     current_board=resource(root,'data/calibration/field_20261117/board_view_classification_arrival_20261117_v1.json')
@@ -87,6 +91,11 @@ class SerialMissionRuntime:
         self.bootstrapped=False
         self.zone=None
         self.grasp_camera_offset = (0., 0., 0.)
+        self.carry_observation_state = None
+        self.payload_cup_from_center_mm = (0., 0.)
+        self.placement_history = {zone: [] for zone in 'BCD'}
+        self.pending_collection_release = None
+        self.release_observation = None
 
     def event(self, phase, **values):
         self.events.append(dict(phase=phase, at=time.monotonic(), **values))
@@ -103,7 +112,9 @@ class SerialMissionRuntime:
             'label':getattr(target,'label',self.held_label),
             'calibration_id':self.geometry.calibration_id,'stamp':rospy.Time.now().to_sec(),
             'zone':self.zone,
-            'arm_pose_mm':self.arm_pose,'cup_offset_mm':self.geometry.cup_offset}
+            'arm_pose_mm':self.arm_pose,'cup_offset_mm':self.geometry.cup_offset,
+            'collection_complete_top_fraction':float(
+                self.config.get('collection_complete_top_fraction',.85))}
         if phase == 'observe_objects':
             payload['center_ordinary_top'] = True
         if phase == 'hold_view' and self.pickup_reference is not None:
@@ -295,13 +306,17 @@ class SerialMissionRuntime:
         return None
 
     def _refresh_hold(self, scene):
-        """Return hold evidence from this frame, preserving state through occlusion."""
+        """Refresh advisory hold evidence without controlling base execution."""
         if (self.held is None or scene is None or scene.scene_id != self.scene_id
                 or scene.observed_at < self.observed_after
                 or scene.observed_at < self.last_hold_seen):
             return False
         if self.observed_empty_for(scene, self.held):
-            raise RuntimeError('gripper visibly empty while carrying; preserve suction and stop travel')
+            if self.carry_observation_state != 'empty_seen':
+                self.event('carry_observation_empty', object_id=self.held,
+                           note='advisory camera evidence; base route remains authoritative')
+                self.carry_observation_state = 'empty_seen'
+            return False
         target = self.observed_target(scene, self.held, self.held_label)
         supported = self.raised_payload(scene, self.held) is not None
         if not supported and target is not None:
@@ -311,12 +326,19 @@ class SerialMissionRuntime:
                 pass
         if supported:
             self.last_hold_seen = max(self.last_hold_seen, scene.observed_at)
+            self.carry_observation_state = 'confirmed'
         return supported
 
     def _wait_for_holding(self, deadline):
         until = min(deadline, time.monotonic()+float(self.config.get('feedback_timeout',15.)))
-        while not self._refresh_hold(self.fresh_scene(until)):
-            pass
+        while time.monotonic() < until:
+            try:
+                scene = self.fresh_scene(until)
+            except TimeoutError:
+                return False
+            if self._refresh_hold(scene):
+                return True
+        return False
 
     def target_on_support(self, scene, object_id, point, original_top):
         tolerance = float(self.geometry.values.get('holding_position_tolerance_mm',25.))
@@ -399,7 +421,7 @@ class SerialMissionRuntime:
                 return target,point
         raise TimeoutError('fresh visual manipulation evidence did not converge')
 
-    def pick(self, target, label, context, *, scene, return_to_support=False, travel_at_left=False):
+    def pick(self, target, label, context, *, scene, return_to_support=False):
         self.open()
         self.ensure()
         if self.held is not None or self.session.pump_may_be_on:
@@ -418,6 +440,13 @@ class SerialMissionRuntime:
         forward = float(self.config.get('stationary_forward_correction_mm', 0.)) if source == 'dlt' else 0.
         if not math.isfinite(approach) or approach <= 0. or not math.isfinite(lift) or lift <= 0.:
             return ActionResult(context, Outcome.UNREACHABLE, 'invalid approach or lift height')
+        use_left = not return_to_support
+        if use_left and label != 'cake':
+            # A 50 mm lift leaves the bottom of a 100 mm block among its neighbors.
+            height = float(self.geometry.values['object_height_mm'][label])
+            margin = float(self.geometry.values.get('height_tolerance_mm', 12.))
+            lift = max(lift, height + margin)
+        self.release_observation = None
         correction = (0., 0., 0.)
         cup = self.observed_cup(scene)
         if cup is not None and source == 'dlt':
@@ -426,11 +455,25 @@ class SerialMissionRuntime:
             if math.hypot(*offset) <= float(self.geometry.values.get('max_visual_correction_mm', 30.)):
                 correction = offset
 
-        # All candidate points come from the same stopped RGB-D frame.
+        # All candidate points come from the same stopped RGB-D frame.  Keep a
+        # distinct result when vision found a real object but the base is too
+        # far away; the mission can then run its existing first-row correction
+        # instead of silently rotating to another recorded station.
+        base_adjustments = []
         for option in self.geometry.pickup_options(target):
             try:
                 projection = self.geometry.grasp_projection(option)
-                if math.hypot(*self.geometry.base_adjustment(option, projection=projection)) > 1.:
+                adjustment = self.geometry.base_adjustment(option, projection=projection)
+                adjustment_norm = math.hypot(*adjustment)
+                if adjustment_norm > 1.:
+                    item = {
+                        'object_id': option.object_id,
+                        'dx_mm': float(adjustment[0]),
+                        'dy_mm': float(adjustment[1]),
+                        'distance_mm': float(adjustment_norm),
+                    }
+                    base_adjustments.append(item)
+                    self.event('pickup_base_adjustment_required', **item)
                     continue
                 nominal = self.geometry.contact_target(option, projection=projection)
                 adjusted = [v+d for v,d in zip(nominal,correction)]
@@ -449,11 +492,26 @@ class SerialMissionRuntime:
             else:
                 break
         else:
+            if base_adjustments:
+                nearest = min(base_adjustments, key=lambda item: item['distance_mm'])
+                return ActionResult(
+                    context,
+                    Outcome.UNREACHABLE,
+                    'pickup base adjustment required: ' + json.dumps(nearest, sort_keys=True),
+                )
             return ActionResult(context, Outcome.UNREACHABLE, 'no grasp point within the arm workspace in the stopped frame')
 
         target = self.selected_target = option
         top_before = self.geometry.point(target)
-        use_left = (label == 'cake' or travel_at_left) and not return_to_support
+        center = target.surface.get('arm_xyz_mm')
+        grasp = projection[0]
+        if (isinstance(center, (list, tuple)) and len(center) >= 2
+                and isinstance(grasp, (list, tuple)) and len(grasp) >= 2):
+            self.payload_cup_from_center_mm = (
+                float(grasp[0]) - float(center[0]),
+                float(grasp[1]) - float(center[1]))
+        else:
+            self.payload_cup_from_center_mm = (0., 0.)
         self.travel_at_left = use_left
         if use_left:
             self.pickup_reference = dict(object_id=target.object_id, polygon_px=target.surface['top_polygon_px'],
@@ -469,8 +527,16 @@ class SerialMissionRuntime:
                    hover_mm=hover, contact_mm=contact, lift_mm=lift_target)
         self.active('pick', target)
         self.move('approach', hover, context.deadline, target_prevalidated=True)
-        self.session.pump(True, deadline=context.deadline, wait_for_current=False)
         self.move('contact', contact, context.deadline, target_prevalidated=True)
+        # Match the teammate-tested sequence: establish physical contact first,
+        # then give the vacuum cup time to seal before the single vertical lift.
+        self.session.pump(True, deadline=context.deadline, wait_for_current=False)
+        suction_dwell = float(self.config.get('pickup_suction_dwell_s', 2.5))
+        if not math.isfinite(suction_dwell) or suction_dwell < 0.:
+            raise MissionError('invalid pickup suction dwell')
+        self.event('suction_seal_dwell', object_id=target.object_id,
+                   seconds=suction_dwell)
+        time.sleep(suction_dwell)
         lift_from = list(self.arm_pose)
         self.held=target.object_id  # possible holding until image evidence settles it
         self.held_label=label
@@ -491,7 +557,7 @@ class SerialMissionRuntime:
         except TimeoutError:
             self.event('holding_observation_unavailable', object_id=target.object_id,
                        observation_stage=observation_stage)
-            return ActionResult(context, Outcome.UNKNOWN,
+            return ActionResult(context, Outcome.ACQUIRED_UNCONFIRMED,
                                 'pump may hold an object; holding not visually confirmed at ' + observation_stage)
         if held is False:
             self.session.pump(False,deadline=context.deadline)
@@ -513,8 +579,6 @@ class SerialMissionRuntime:
             self.held=None;self.held_label=''
             self.observe_objects()
             return ActionResult(context,Outcome.CONFIRMED,'measured lift, visual hold and return to original support confirmed')
-        if not use_left:
-            self.move('transport', self.geometry.values['transport_pose_mm'], context.deadline, loaded=True)
         self.active('carrying',target)
         self.event('holding_confirmed', object_id=target.object_id, observed_top_mm=point,
                    observation_stage=observation_stage, left_travel=use_left)
@@ -522,12 +586,16 @@ class SerialMissionRuntime:
 
     def check_carrying(self, scene):
         if self.held is None:
-            return
+            return False
         camera_at = max(self.last_hold_seen, scene.observed_at if scene is not None
                         and scene.scene_id == self.scene_id else 0.)
         if time.monotonic()-camera_at > float(self.config.get('holding_observation_timeout',2.)):
-            raise RuntimeError('RGB-D stream expired while carrying; preserve suction and stop travel')
-        self._refresh_hold(scene)
+            if self.carry_observation_state != 'stale':
+                self.event('carry_observation_stale', object_id=self.held,
+                           note='advisory camera stream; base route remains authoritative')
+                self.carry_observation_state = 'stale'
+            return False
+        return self._refresh_hold(scene)
 
     def _observe_release_zone(self, zone, deadline):
         self.observed_after = time.monotonic()
@@ -540,35 +608,158 @@ class SerialMissionRuntime:
                 break
             holding = self._refresh_hold(scene)
             placement = scene.manipulation.get('placement')
-            if holding and placement and placement.get('zone') == zone and placement.get('candidates_arm_mm'):
+            if ((holding or self.held is not None) and placement
+                    and placement.get('zone') == zone):
                 return placement
         return None
 
-    def _reachable_release(self, placement, label, approach_height, deadline):
+    def _center_release(self, zone, label, context):
+        """Reuse the measured zone from these attempts without asking vision again."""
+        observation = self.release_observation
+        if observation is None or observation[:2] != (zone, context.object_id):
+            return None
+        placement = observation[2]
+        polygon = self._placement_polygon(placement)
+        floor = float(placement['support_z_mm'])
+        values = self.geometry.values
+        width = float(values.get('object_width_mm', {}).get(label, 100.))
+        height = float(values.get('object_height_mm', {}).get(label, 100.))
+        yaw = float(self.config.get('collection_payload_yaw_rad', 0.))
+        dx, dy = self.payload_cup_from_center_mm
+        gap = float(values.get('release_bottom_clearance_mm', 100.))
+        margin = float(values.get('height_tolerance_mm', 12.))
+        known_tops = [(p.footprint_mm, p.expected_top_z_mm)
+                      for p in self.placement_history.get(zone, ())]
+        known_tops.extend((top['polygon_mm'], top['z_mm'])
+                          for top in placement.get('visible_tops', ())
+                          if top.get('polygon_mm') and isinstance(top.get('z_mm'), (int, float)))
+        center_x = sum(x for x, _ in polygon) / len(polygon)
+        xs = {center_x, *(p[0] - dx for p in placement.get('candidates_arm_mm', ()))}
+        for x in sorted(xs, key=lambda x: (abs(x - center_x), x)):
+            footprint = square((x, -dy), width, yaw)
+            if not inside(footprint, polygon, 0.):
+                continue
+            support = max((z for top, z in known_tops if math.isfinite(z)
+                           and overlap_area(footprint, top) > 0.), default=floor)
+            z = max(floor + gap, support + margin) + height + self.geometry.cup_offset
+            release = [x + dx, 0., z]
+            above = [x + dx, 0., max(z, self.arm_pose[2])]
+            if (self.session.validate_target(release, context.deadline)
+                    and (above == release or self.session.validate_target(above, context.deadline))):
+                self.event('collection_center_release_plan', zone=zone, object_id=context.object_id,
+                           release_mm=release, above_mm=above)
+                return release, above, polygon, support
+        return None
+
+    @staticmethod
+    def _placement_polygon(placement):
         polygon = placement.get('polygon_arm_mm')
         if (not isinstance(polygon, (list, tuple)) or len(polygon) < 3
                 or any(not isinstance(p, (list, tuple)) or len(p) != 2
                        or not all(type(v) in (int, float) and math.isfinite(v) for v in p)
                        for p in polygon)):
             raise GeometryUnavailable('no valid observed destination polygon')
-        support = float(placement['support_z_mm'])
-        height = float(self.geometry.values.get('object_height_mm', {}).get(label, 100.))
-        z = support + height + float(self.geometry.values.get('release_bottom_clearance_mm', 100.)) + self.geometry.cup_offset
-        for x, y, *_ in placement['candidates_arm_mm']:
-            release = [x, y, z]
-            above = [x, y, max(z + 40., approach_height)]
-            if self.session.validate_target(release, deadline) and self.session.validate_target(above, deadline):
-                return release, above, polygon, support
-        return None
+        support = placement.get('support_z_mm')
+        if type(support) not in (int, float) or not math.isfinite(support):
+            raise GeometryUnavailable('no measured destination floor height')
+        return polygon
 
-    def drop(self, zone, label, context):
+    def _reachable_release(self, placement, label, approach_height, deadline):
+        polygon = self._placement_polygon(placement)
+        support = float(placement['support_z_mm'])
+        if self.zone == 'A':
+            height = float(self.geometry.values.get('object_height_mm', {}).get(label, 100.))
+            z = (support + height
+                 + float(self.geometry.values.get('release_bottom_clearance_mm', 100.))
+                 + self.geometry.cup_offset)
+            for x, y, *_ in placement['candidates_arm_mm']:
+                release = [x, y, z]
+                above = [x, y, max(z + 40., approach_height)]
+                if (self.session.validate_target(release, deadline)
+                        and self.session.validate_target(above, deadline)):
+                    return release, above, polygon, support
+            return None
+
+        if self.zone not in self.placement_history:
+            raise GeometryUnavailable('unsupported collection zone: ' + str(self.zone))
+        mode = self.config.get('collection_placement_mode', 'flat')
+        if mode not in ('flat', 'stack'):
+            raise GeometryUnavailable('collection_placement_mode must be flat or stack')
+        stack_gap = self.config.get('collection_stack_release_gap_mm')
+        if mode == 'stack' and (type(stack_gap) not in (int, float)
+                                or not math.isfinite(stack_gap) or stack_gap < 0.):
+            raise GeometryUnavailable('stack mode requires a measured collection_stack_release_gap_mm')
+
+        history = self.placement_history[self.zone]
+        tops = []
+        for item in placement.get('visible_tops', ()):
+            try:
+                top = Top(str(item['object_id']), tuple(map(float, item['center_mm'])),
+                          tuple(tuple(map(float, point)) for point in item['polygon_mm']),
+                          float(item['z_mm']), float(item['tilt_rad']),
+                          item.get('complete') is True)
+            except (KeyError, TypeError, ValueError):
+                continue
+            tops.append(top)
+        known = {item.object_id for item in history}
+        obstacles = tuple(top.polygon_mm for top in tops if top.object_id not in known)
+        values = self.geometry.values
+        limits = Limits(
+            float(self.config.get('collection_line_margin_mm', .5)),
+            float(values.get('release_bottom_clearance_mm', 100.)),
+            float(stack_gap or 0.), self.geometry.cup_offset,
+            float(self.config.get('collection_support_z_tolerance_mm', 6.)),
+            math.radians(float(self.config.get('collection_max_tilt_deg', 4.6))),
+            float(self.config.get('collection_min_overlap', .85)),
+            float(self.config.get('collection_support_inset_mm', 12.)))
+        payload = Payload(
+            self.held or '',
+            float(values.get('object_width_mm', {}).get(label, 100.)),
+            float(values.get('object_height_mm', {}).get(label, 100.)),
+            float(self.config.get('collection_payload_yaw_rad', 0.)),
+            self.payload_cup_from_center_mm)
+        remaining = int(self.config.get('each_count', 3)) - len(history)
+        common = dict(
+            polygon=tuple(tuple(map(float, point)) for point in polygon),
+            floor_z=support,
+            sites=tuple(tuple(map(float, point[:2]))
+                        for point in placement.get('candidates_arm_mm', ())),
+            placed=tuple(history), obstacles=obstacles, remaining=remaining,
+            limits=limits, approach_z=float(approach_height),
+            reachable=lambda candidate: (
+                self.session.validate_target(candidate.release_mm, deadline)
+                and self.session.validate_target(candidate.approach_mm, deadline)),
+            depth=lambda point: point[0])
+        try:
+            if mode == 'stack':
+                plan = stack(payload, tops=tuple(tops), **common)
+            else:
+                plan = flat(payload, **common)
+        except NoSite as exc:
+            self.event('collection_release_unavailable', zone=self.zone,
+                       mode=mode, reason=str(exc))
+            return None
+        self.pending_collection_release = (self.zone, plan)
+        self.event('collection_release_plan', zone=self.zone, mode=mode,
+                   plan=asdict(plan), visible_top_ids=[top.object_id for top in tops])
+        return list(plan.release_mm), list(plan.approach_mm), polygon, plan.support_z_mm
+
+    def drop(self, zone, label, context, *, center=False):
         if self.held!=context.object_id or self.held_label!=label:
             return ActionResult(context,Outcome.UNKNOWN,'placement does not match the held object')
+        self.pending_collection_release = None
         slot=self.slots.get(zone,0)
         region=None;polygon=None;above=None
         landing_kind='collection'
         self.zone=zone
-        if self.geometry.values.get('placement_mode')=='visual_red_zone':
+        if center:
+            plan = self._center_release(zone, label, context)
+            if plan is None:
+                return ActionResult(context, Outcome.UNREACHABLE,
+                                    'no reachable center release within the measured ' + zone + ' zone')
+            release, above, polygon, support = plan
+            landing_kind = 'center_fallback'
+        elif self.geometry.values.get('placement_mode')=='visual_red_zone':
             use_left = self.left_view_workflow(label)
             view_pose = (self.config['cake_left_view_pose_mm'] if use_left
                          else self.geometry.values.get('placement_view_pose_mm'))
@@ -583,40 +774,43 @@ class SerialMissionRuntime:
                     self.event('placement_view_retry', zone=zone, target_mm=view)
                     self.move('placement_view', view, context.deadline, loaded=True)
                 placement = self._observe_release_zone(zone, context.deadline)
-                if self.last_hold_seen < self.observed_after:
-                    return ActionResult(context, Outcome.UNKNOWN, 'no fresh holding evidence at the release station')
                 if placement is not None:
                     try:
+                        self._placement_polygon(placement)
+                        self.release_observation = (zone, context.object_id, placement)
                         plan = self._reachable_release(placement, label, approach_height, context.deadline)
                     except GeometryUnavailable as exc:
-                        return ActionResult(context, Outcome.UNKNOWN, str(exc))
+                        return ActionResult(context, Outcome.UNREACHABLE, str(exc))
                     if plan is not None:
                         break
             if plan is None:
                 if zone=='A' or not self.config.get('allow_transport_zone_fallback',False):
-                    return ActionResult(context, Outcome.UNKNOWN, 'no observed reachable free floor in the destination red zone')
+                    return ActionResult(context, Outcome.UNREACHABLE,
+                                        'no observed reachable release in the destination red zone')
                 try:release,region,support=self.geometry.transport_release(zone,label,slot)
                 except GeometryUnavailable as exc:return ActionResult(context,Outcome.UNKNOWN,str(exc))
                 landing_kind='transport'
                 self.event('transport_fallback_plan',zone=zone,release_mm=release,recorded_region=region)
             else:
                 release, above, polygon, support = plan
-                region=[min(p[0] for p in polygon),max(p[0] for p in polygon),min(p[1] for p in polygon),max(p[1] for p in polygon)]
                 self.event('visual_release_plan',zone=zone,release_mm=release,observed_region=placement)
         else:
             self.observed_after = time.monotonic()
             self._wait_for_holding(context.deadline)
             release=self.geometry.release(zone,label,slot)
             support=float(self.geometry.values.get('drop_support_z_mm',{}).get(zone,self.geometry.support_z))
+        if polygon is not None:
+            xs, ys = zip(*polygon)
+            region = [min(xs), max(xs), min(ys), max(ys)]
         region=region or self.geometry.values.get('drop_regions_arm_mm',{}).get(zone)
         if (not isinstance(region, (list, tuple)) or len(region)!=4
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in region)
                 or region[0]>=region[1] or region[2]>=region[3] or not math.isfinite(support)):
-            return ActionResult(context,Outcome.UNKNOWN,'no measured placement region for '+zone)
+            return ActionResult(context,Outcome.UNREACHABLE,'no measured placement region for '+zone)
         if above is None:
             above=[release[0],release[1],max(release[2]+40.,self.arm_pose[2])]
             if not all(self.session.validate_target(point,context.deadline) for point in (release,above)):
-                return ActionResult(context,Outcome.UNKNOWN,'destination is outside the arm reach')
+                return ActionResult(context,Outcome.UNREACHABLE,'destination is outside the arm reach')
         before_release = {d.object_id for d in self.last_scene.detections} if self.last_scene is not None else set()
         self.active('place')
         self.move('place_approach',above,context.deadline,loaded=True,target_prevalidated=True)
@@ -626,7 +820,6 @@ class SerialMissionRuntime:
         clear_view = polygon is not None and self.geometry.values.get('cake_pickup_view_left_mm') is not None
         if clear_view:
             self.park_left(context.deadline)
-        self.active('verify_placement')
         height=float(self.geometry.values.get('object_height_mm',{}).get(label,100.))
         tolerance=float(self.geometry.values.get('height_tolerance_mm',12.))
         half_width = float(self.geometry.values.get('object_width_mm', {}).get(label, 100.))/2.
@@ -649,11 +842,26 @@ class SerialMissionRuntime:
             scene = self.last_scene
             if self.observed_empty_for(scene,context.object_id):
                 return True
+            # A B/C/D release plan already supplies independent geometric
+            # evidence: the released block is a new stable tracker inside the
+            # measured collection polygon at the planned support height.  A
+            # stacked block is necessarily closer than one full block height
+            # to the parked cup, so the legacy floor-only separation test must
+            # not reject a valid second or third layer.
+            hand = scene.manipulation.get('gripper') or {}
+            if (self.pending_collection_release is not None
+                    and self.pending_collection_release[0] == zone):
+                planned = self.pending_collection_release[1]
+                return (not self.session.pump_may_be_on
+                        and hand.get('state') != 'occupied'
+                        and not hand.get('occupied_rays', 0)
+                        and not self.raised_payload(scene,context.object_id)
+                        and math.dist(point[:2],planned.center_mm) <= half_width
+                        and abs(point[2]-planned.expected_top_z_mm) <= tolerance)
             # At the left view the cup may be off-image. A new, stable block
             # at the released slot is independent evidence when it is
             # vertically separated from the measured cup by a full height.
             cup_z = self.arm_pose[2] - self.grasp_camera_offset[2] - self.geometry.cup_offset
-            hand = scene.manipulation.get('gripper') or {}
             return (clear_view and hand.get('state') != 'occupied'
                     and not hand.get('occupied_rays', 0)
                     and not self.raised_payload(scene,context.object_id)
@@ -678,34 +886,48 @@ class SerialMissionRuntime:
                     matches.append(detection)
             return matches[0] if len(matches) == 1 else None
 
-        try:
-            landed,point=self._wait_target(context.object_id,min(context.deadline,time.monotonic()+
-                float(self.config.get('feedback_timeout',15.))),lambda d,p:
-                verified_landing(p),
-                point_of=lambda d:self.geometry.point(d,require_fit=False),stable_mm=tolerance,
-                resolve_target=landing_target)
-        except TimeoutError:
-            scene = self.last_scene
-            if (self.session.pump_may_be_on or scene is None or scene.scene_id != self.scene_id
-                    or scene.observed_at < self.observed_after
-                    or not 0 <= time.monotonic()-scene.observed_at <= float(self.config.get('observation_max_age',2.))
-                    or not self.observed_empty_for(scene,context.object_id)):
-                return ActionResult(context,Outcome.UNKNOWN,'release commanded; hand state or final region not verified')
+        landed = point = None
+        if center:
             outcome = Outcome.RELEASED_UNCONFIRMED
-            evidence = 'fresh depth confirms empty cup; correct final region not observed'
+            evidence = 'center fallback pump-off confirmed; landing not observed'
         else:
-            outcome = Outcome.CONFIRMED
-            evidence = 'fresh stable released top inside '+zone+' '+landing_kind+' slot '+str(slot)
+            self.active('verify_placement')
+            try:
+                landed,point=self._wait_target(context.object_id,min(context.deadline,time.monotonic()+
+                    float(self.config.get('feedback_timeout',15.))),lambda d,p:
+                    verified_landing(p),
+                    point_of=lambda d:self.geometry.point(d,require_fit=False),stable_mm=tolerance,
+                    resolve_target=landing_target)
+            except TimeoutError:
+                outcome = Outcome.RELEASED_UNCONFIRMED
+                evidence = 'pump-off release completed; final region was not observed'
+            else:
+                outcome = Outcome.CONFIRMED
+                evidence = 'fresh stable released top inside '+zone+' '+landing_kind+' slot '+str(slot)
         self.held=None;self.held_label='';self.selected_target=None
+        self.payload_cup_from_center_mm = (0., 0.)
         self.travel_at_left = False
         self.zone=None
         self.slots[zone]=slot+1
         self.active('empty')
         if outcome == Outcome.CONFIRMED:
+            if self.pending_collection_release is not None and self.pending_collection_release[0] == zone:
+                planned = self.pending_collection_release[1]
+                dx, dy = point[0]-planned.center_mm[0], point[1]-planned.center_mm[1]
+                observed = replace(
+                    planned, object_id=landed.object_id,
+                    center_mm=(float(point[0]), float(point[1])),
+                    footprint_mm=tuple((x+dx, y+dy) for x, y in planned.footprint_mm),
+                    expected_top_z_mm=float(point[2]))
+                self.placement_history[zone].append(observed)
+                self.event('collection_release_confirmed', zone=zone,
+                           plan=asdict(observed), mode=self.config.get('collection_placement_mode','flat'))
             self.event('placement_confirmed',object_id=context.object_id,zone=zone,slot=slot,point_mm=point,
                        landing_kind=landing_kind, observed_object_id=landed.object_id)
         else:
             self.event('release_unconfirmed',object_id=context.object_id,expected_zone=zone,slot=slot,evidence=evidence)
+        self.pending_collection_release = None
+        self.release_observation = None
         return ActionResult(context,outcome,evidence)
 
     def read_board(self, run_id, station):

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""One Enter starts field bring-up, stationary alignment and the competition mission."""
+"""Prepare the field stack and start the competition mission on one Enter."""
 import argparse
 import atexit
 from functools import partial
 import json
 import os
 from pathlib import Path
+import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -23,10 +25,94 @@ AMCL_COMPARISON = {
 }
 
 
+_OWNED_COMPONENTS = []
+_CLEANUP_RUNNING = False
+
+
+def _request_ros_stop(owned):
+    """Stop this launcher's mission/navigation before its child groups exit."""
+    if 'mission' in owned and shutil.which('rostopic'):
+        try:
+            subprocess.run(
+                ['rostopic', 'pub', '-1', '/suat/mission/stop', 'std_msgs/Bool', 'data: true'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if 'navigation' in owned and shutil.which('rosservice'):
+        try:
+            subprocess.run(
+                ['rosservice', 'call', '/suat_navigation_gate/stop'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def cleanup_spawned_components():
+    """Terminate only process groups created by this launcher invocation."""
+    global _CLEANUP_RUNNING
+    if _CLEANUP_RUNNING:
+        return
+    owned = {name for name,process in _OWNED_COMPONENTS if process.poll() is None}
+    alive = [process for _,process in _OWNED_COMPONENTS if process.poll() is None]
+    if not alive:
+        return
+    _CLEANUP_RUNNING = True
+    try:
+        _request_ros_stop(owned)
+        for sig, wait_seconds in ((signal.SIGINT, 2.), (signal.SIGTERM, 1.)):
+            for process in reversed(alive):
+                if process.poll() is not None:
+                    continue
+                try:
+                    if hasattr(os, 'killpg'):
+                        os.killpg(os.getpgid(process.pid), sig)
+                    elif sig == signal.SIGINT:
+                        process.terminate()
+                    else:
+                        process.kill()
+                except (OSError, ProcessLookupError):
+                    pass
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline and any(
+                    process.poll() is None for process in alive):
+                time.sleep(.05)
+        for process in alive:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+    finally:
+        _CLEANUP_RUNNING = False
+
+
+def install_cleanup_handlers():
+    atexit.register(cleanup_spawned_components)
+
+    def exit_after_cleanup(signum, _frame):
+        cleanup_spawned_components()
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, exit_after_cleanup)
+
+
 def spawn_logged_component(root, logs, name, command, env=None):
     with (logs / (name + '.log')).open('w') as output:
-        return subprocess.Popen(command, cwd=str(root), stdin=subprocess.DEVNULL, stdout=output,
-                                stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        process = subprocess.Popen(command, cwd=str(root), stdin=subprocess.DEVNULL, stdout=output,
+                                   stderr=subprocess.STDOUT, start_new_session=True, env=env)
+    _OWNED_COMPONENTS.append((name,process))
+    return process
 
 
 def ready(check, process, seconds):
@@ -128,9 +214,8 @@ def set_amcl_comparison(profile, report_path):
 
 
 def missing_base_command(nodes, topics):
-    """Restore only the missing base on an otherwise retained localization stack."""
-    if (not {'/amcl','/map_server'} <= set(nodes) or '/scan' not in topics
-            or '/odom' in topics or '/spark_base_server' in nodes):
+    """Restore only the missing base; the existing lidar keeps its serial lease."""
+    if '/scan' not in topics or '/odom' in topics or '/spark_base_server' in nodes:
         return None
     if '/cmd_vel' in topics:
         raise RuntimeError('cannot start the missing base driver while /cmd_vel has a publisher')
@@ -146,6 +231,62 @@ def missing_base_command(nodes, topics):
                 'start_camera:=false','enable_arm_tel:=false','arm_type_tel:=uarm',
                 'camera_type_tel:=d435','lidar_type_tel:=ydlidar_g2']
     return ['roslaunch','spark_base','spark_base.launch','serialport:='+device]
+
+
+def _node_workspace(node_name):
+    """Return the catkin workspace recorded in a local ROS node environment."""
+    import rosgraph
+    import xmlrpc.client
+
+    caller = '/suat_competition_pre_enter_check'
+    uri = rosgraph.Master(caller).lookupNode(node_name)
+    code, message, pid = xmlrpc.client.ServerProxy(uri).getPid(caller)
+    if code != 1:
+        raise RuntimeError('cannot read PID for %s: %s' % (node_name, message))
+    environ = Path('/proc/%d/environ' % int(pid)).read_bytes().split(b'\0')
+    values = {}
+    for item in environ:
+        if b'=' in item:
+            key, value = item.split(b'=', 1)
+            values[key.decode(errors='replace')] = value.decode(errors='replace')
+    for source in values.get('ROS_PACKAGE_PATH', '').split(':'):
+        path = Path(source)
+        if path.name == 'src' and (path.parent / 'devel').exists():
+            return path.parent.resolve()
+    return None
+
+
+def preflight_before_enter(root, configuration, *, to_board=False):
+    """Reject deterministic robot-environment faults before consuming Enter."""
+    if not to_board:
+        serial_device = configuration.get('arm_serial_device')
+        if not serial_device:
+            raise RuntimeError('mission configuration has no arm_serial_device')
+        device = Path(serial_device)
+        if (not device.is_char_device() or not os.access(str(device), os.R_OK | os.W_OK)):
+            raise RuntimeError('arm controller serial device is unavailable before Enter: '
+                               + str(device))
+
+    import rosgraph
+    if not rosgraph.is_master_online():
+        return
+    import rosnode
+    nodes = set(rosnode.get_node_names())
+    if to_board and '/suat_mission' in nodes:
+        raise RuntimeError('an existing mission node is running before Enter')
+    foreign = []
+    for name in ('/suat_mission', '/suat_navigation_gate', '/move_base'):
+        if name not in nodes:
+            continue
+        try:
+            workspace = _node_workspace(name)
+        except Exception as exc:
+            raise RuntimeError('cannot verify the existing %s before Enter: %s' % (name, exc))
+        if workspace is not None and workspace != root.resolve():
+            foreign.append('%s=%s' % (name, workspace))
+    if foreign:
+        raise RuntimeError('existing ROS nodes belong to another workspace before Enter: '
+                           + ', '.join(foreign))
 
 
 def navigate_to_board(root, configuration, keepout_file, logs, planner, station_id=None, *, speed, entered_at):
@@ -168,7 +309,7 @@ def navigate_to_board(root, configuration, keepout_file, logs, planner, station_
         station = mission_stations(root,configuration,nav.binding)['Classification_area']['pose']
         if configuration.get('board_station_records_file'):
             records = json.loads((root / configuration['board_station_records_file']).read_text(encoding='utf-8'))
-            candidates = board_station_candidates(station, nav.binding, records)
+            candidates = board_station_candidates(station, nav.binding, records, forward_4cm=True)[:1]
         else:
             candidates = ({'id': 'active_route', 'pose': station},)
         if station_id is not None:
@@ -254,8 +395,9 @@ def navigate_to_board(root, configuration, keepout_file, logs, planner, station_
 
 
 def main():
+    install_cleanup_handlers()
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('scope',choices=('cake-only','full'),nargs='?',default='cake-only')
+    parser.add_argument('scope',choices=('full',),nargs='?',default='full')
     parser.add_argument('--speed',choices=('fast',),default='fast')
     parser.add_argument('--planner',choices=('path',),default='path')
     parser.add_argument('--at-start-a',action='store_true',
@@ -282,8 +424,7 @@ def main():
         parser.error('--amcl-profile requires --at-start-a')
     root=Path(__file__).resolve().parents[1]
     import yaml
-    default_config = ('mission_full.yaml'
-                      if args.scope == 'full' and not args.to_board else 'mission.yaml')
+    default_config = 'mission.yaml'
     mission_config=(root/(args.mission_config or Path('src/suat_mission/config')/default_config).expanduser()).resolve()
     if not mission_config.is_file():
         parser.error('mission configuration missing: '+str(mission_config))
@@ -340,14 +481,19 @@ def main():
             parser.error('missing thefile.txt calibration for ' + ', '.join(missing))
     entered_at=None
     if not args.calibration_preview:
+        preflight_before_enter(root, configuration, to_board=args.to_board)
         if not sys.stdin.isatty():
             parser.error('one fresh Enter must come from the operator terminal')
-        discard_pending_input()
-        prompt=('Press Enter once to align at A and navigate to the board station: ' if args.to_board
-                else 'Press Enter once to start the field stack and mission: ')
-        if input(prompt)!='':
-            parser.error('press Enter on an empty line')
-        entered_at=time.monotonic()
+        # The operator may place the robot after opening the A-start console.
+        # Use that Enter for both the localization setup and the prepared run.
+        if args.at_start_a:
+            discard_pending_input()
+            prompt = ('Press Enter once to align at A and navigate to the board station: '
+                      if args.to_board else
+                      'Place Spark at A facing D. Press Enter once to start: ')
+            if input(prompt)!='':
+                parser.error('press Enter on an empty line')
+            entered_at=time.monotonic()
     prefix='a_to_board_acceptance_' if args.to_board else 'competition_start_'
     logs=root/'reports/runs'/(prefix+time.strftime('%Y%m%d_%H%M%S'))
     logs.mkdir(parents=True,exist_ok=False)
@@ -387,11 +533,18 @@ def main():
         except rospy.ROSException:return None
     state=message('/suat/mission/state',.5)
     mission_exists='/suat_mission' in rosnode.get_node_names()
+    if (mission_exists and state is not None
+            and state.get('workspace_root') not in (None,str(root))):
+        raise RuntimeError('the existing mission belongs to another workspace: '
+                           + str(state.get('workspace_root')))
     if not args.to_board and mission_exists and state is None:
         raise RuntimeError('existing mission state is unavailable; refusing to replace it')
     if state and any(state.get(key) for key in ('worker_id','preparing','prepared','recovery_required')):
         raise RuntimeError('existing mission is prepared, active or requires recovery; no second worker started')
     nav=message('/suat/navigation/state',1.)
+    if (nav and nav.get('workspace_root') not in (None,str(root))):
+        raise RuntimeError('the running navigation stack belongs to another workspace: '
+                           + str(nav.get('workspace_root')))
     if nav and (nav.get('state')=='ARMED' or nav.get('active_goal')):
         raise RuntimeError('another navigation leg is active')
     if not args.to_board and mission_exists:
@@ -406,8 +559,12 @@ def main():
         localization=None
         base_command=missing_base_command(nodes,topics)
         if base_command:
-            print('Restoring the missing Spark base driver for the running localization stack.',flush=True)
-            localization=spawn('base_recovery',base_command)
+            print('Restoring Spark base odometry while keeping the existing lidar.',flush=True)
+            base=spawn('base_recovery',base_command)
+            if not ready(lambda: '/odom' in dict(rospy.get_published_topics()),base,12.):
+                raise RuntimeError('Spark base did not restore /odom; see '+str(logs/'base_recovery.log'))
+            nodes=rosnode.get_node_names()
+            topics=dict(rospy.get_published_topics())
         if '/map' not in topics and not {'/map_server','/amcl'}.intersection(nodes):
             if not args.at_start_a:
                 raise RuntimeError('automatic localization startup requires the robot at the saved A pose and --at-start-a')
@@ -427,6 +584,17 @@ def main():
                                % (missing,'/amcl' in rosnode.get_node_names(),logs))
         if not ready(lambda: not missing_camera(),camera,20.):
             raise RuntimeError('RGB-D camera is missing '+', '.join(missing_camera())+'; logs: '+str(logs))
+
+        from sensor_msgs.msg import Image
+        image_topics=('/camera/color/image_raw',) if args.to_board else (
+            '/camera/color/image_raw','/camera/aligned_depth_to_color/image_raw')
+        for topic in image_topics:
+            try:
+                frame=rospy.wait_for_message(topic,Image,timeout=5.)
+            except rospy.ROSException as exc:
+                raise RuntimeError('camera topic has no frames before task preparation: '+topic) from exc
+            if not frame.width or not frame.height:
+                raise RuntimeError('camera topic returned an empty frame: '+topic)
 
         open_observation_windows(root,spawn,rosnode.get_node_names())
     if alignment_report:
@@ -448,10 +616,12 @@ def main():
     def desired_navigation(state):
         return (state and state.get('owner')=='/suat_mission'
                 and state.get('speed_profile')=='fast' and state.get('profile')=='field_path'
-                and state.get('board_terminal_stop') is True
-                and state.get('stop_replan_geometry') is True
-                and state.get('live_stop_scan_evidence') is True
-                and state.get('fixed_fast_path_tracking') is True
+                and state.get('health') is None
+                and state.get('active_goal') is False
+                and state.get('inputs_clear') is True
+                and state.get('state') in ('DISARMED','LATCHED')
+                and state.get('continuous_station_heading') is True
+                and state.get('execution_obstacle_policy')=='fixed_map_plan_only'
                 and state.get('loaded_footprint_routes') is True
                 and state.get('workspace_root') == str(root)
                 and state.get('mission_keepout') is True
@@ -463,6 +633,9 @@ def main():
                      rospy.get_param('/move_base/GlobalPlanner/use_grid_path',None)==expected_grid_path))
 
     nav=message('/suat/navigation/state',1.)
+    if (nav and nav.get('workspace_root') not in (None,str(root))):
+        raise RuntimeError('the running navigation stack belongs to another workspace: '
+                           + str(nav.get('workspace_root')))
     if nav and (nav.get('state')=='ARMED' or nav.get('active_goal')):
         raise RuntimeError('another navigation leg is active')
     if nav is None and '/suat_navigation_gate' in rosnode.get_node_names():
@@ -500,7 +673,7 @@ def main():
                      'navigation_speed:='+args.speed,
                      'navigation_planner_mode:='+args.planner,'geometry_file:='+str(geometry),
                      'config:='+str(mission_config),
-                     'observation_target:='+('cake' if args.scope=='cake-only' else 'clock')]
+                     'observation_target:=clock']
     process=spawn('mission',mission_command)
     deadline=time.monotonic()+15.
     while time.monotonic()<deadline:
@@ -514,7 +687,7 @@ def main():
     if args.calibration_preview:
         print('Observation preview only: mission was not prepared or started; no arm task was opened.',flush=True)
         return 0
-    result=run_console(['--scope',args.scope],entered_at=entered_at)
+    result=run_console(['--scope',args.scope], entered_at=entered_at)
     print('No per-stage commands are needed. Result code: '+str(result),flush=True)
     if result == 1:
         print('Mission finished with an incomplete result. See the saved run report.',flush=True)

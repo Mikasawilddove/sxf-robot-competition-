@@ -69,7 +69,7 @@ def main(argv=None):
                         help='\u76ee\u6807\u70b9\u540d\u79f0\uff0c\u9ed8\u8ba4 Classification_area')
     parser.add_argument('--execute', action='store_true',
                         help='\u5148\u68c0\u67e5\u89c4\u5212\uff0c\u6210\u529f\u540e\u7acb\u5373\u6267\u884c\u771f\u5b9e\u5e95\u76d8\u5bfc\u822a')
-    parser.add_argument('--mission-config', type=Path, default=ROOT/'src/suat_mission/config/mission.yaml')
+    parser.add_argument('--mission-config', type=Path, default=ROOT/'src/suat_mission/config/mission_full.yaml')
     args = parser.parse_args(argv)
     try:
         import yaml

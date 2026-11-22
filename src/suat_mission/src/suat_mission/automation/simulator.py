@@ -72,6 +72,9 @@ class SimRobot:
     def stop_motion(self):
         self.commands.append("stop_motion")
 
+    def empty_confirmed(self):
+        return self.holding is None
+
 
 def main():
     parser = argparse.ArgumentParser(description="Run a local simulated 10-block match")

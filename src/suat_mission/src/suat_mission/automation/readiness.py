@@ -69,7 +69,7 @@ def inspect_config(config, recorded=None, *, binding=None):
     slots = config.get('board_slots')
     require(isinstance(slots, (list, tuple)) and len(slots) == 3
             and all(isinstance(slot, str) for slot in slots) and set(slots) == {'B', 'C', 'D'},
-            'board.slots', 'three camera-order slots B/C/D are required even for cake-only')
+            'board.slots', 'full match requires the three camera-order slots B/C/D')
     require(config.get('board_axis', 'x') in ('x', 'y'), 'board.axis', 'must be x or y')
     try:
         validate_board_configuration(config)
@@ -154,6 +154,21 @@ def inspect_serial_config(config, binding):
         if not finite_vector(view_pose,3):
             raise ValueError('cake_left_view_pose_mm requires a finite [x, y, z]')
         geometry.check_pose(view_pose,side_view=True)
+        placement_mode = config.get('collection_placement_mode', 'flat')
+        if placement_mode not in ('flat', 'stack'):
+            issues.append({'code':'placement.mode',
+                           'detail':'collection_placement_mode must be flat or stack'})
+        stack_gap = config.get('collection_stack_release_gap_mm')
+        if (placement_mode == 'stack' and (type(stack_gap) not in (int,float)
+                or not math.isfinite(stack_gap) or stack_gap < 0)):
+            issues.append({'code':'placement.stack_gap',
+                           'detail':'stack mode requires a measured nonnegative release gap'})
+        complete_fraction = config.get('collection_complete_top_fraction', .85)
+        if (type(complete_fraction) not in (int,float)
+                or not math.isfinite(complete_fraction)
+                or not 0 < complete_fraction <= 1):
+            issues.append({'code':'placement.complete_top_fraction',
+                           'detail':'complete top fraction must be in (0, 1]'})
         for zone in scope.delivery_zones:
             if geometry.values.get('placement_mode')=='visual_red_zone':continue
             slots=geometry.values.get('drop_slots_arm_mm',{}).get(zone,[])

@@ -11,6 +11,7 @@ class Outcome(str, Enum):
     CANCELLED = 'cancelled'
     TIMEOUT = 'timeout'
     NOT_ACQUIRED = 'not_acquired'
+    ACQUIRED_UNCONFIRMED = 'acquired_unconfirmed'
     UNREACHABLE = 'unreachable'
     RELEASED_UNCONFIRMED = 'released_unconfirmed'
 

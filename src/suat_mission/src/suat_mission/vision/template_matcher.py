@@ -1,5 +1,6 @@
 """Offline OpenCV template detector, usable with real reference crops later."""
 import math
+from itertools import product
 from dataclasses import asdict
 
 import cv2
@@ -121,9 +122,9 @@ class TemplateMatcher:
                               'score_margin':score_margin,'score_semantics':'TM_CCOEFF_NORMED'}}
 
     def match_board_icon_row(self, image):
-        """Find the three icons in the original image using local class competition."""
+        """Select a complete row from spatial candidates, not global class maxima."""
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-        best = {}
+        candidates = {label: [] for label in OBJECTS}
         responses = []
         for label, template in self.variants:
             height, width = template.shape
@@ -131,22 +132,20 @@ class TemplateMatcher:
                 continue
             response = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
             responses.append((label, height, width, response))
-            _, score, _, (x, y) = cv2.minMaxLoc(response)
-            if label not in best or score > best[label].score:
-                best[label] = Detection(label, score, x + width/2., y + height/2., width, height)
+            peaks = response.copy()
+            for _ in range(6):
+                _, score, _, (x, y) = cv2.minMaxLoc(peaks)
+                if not math.isfinite(score) or score <= 0.:
+                    break
+                candidates[label].append(Detection(label, score, x+width/2., y+height/2., width, height))
+                peaks[max(0,y-height//2):y+height//2+1,
+                      max(0,x-width//2):x+width//2+1] = -1.
 
-        if set(best) != set(OBJECTS):
-            return ()
-        row = sorted(best.values(), key=lambda icon: icon.x)
-        gaps = [right.x - left.x for left, right in zip(row, row[1:])]
-        width = float(np.median([icon.width for icon in row]))
-        height = float(np.median([icon.height for icon in row]))
-        if (not all(width <= gap <= 2.4 * width for gap in gaps)
-                or max(gaps) > 1.45 * min(gaps)
-                or np.ptp([icon.y for icon in row]) > .30 * height):
-            return ()
-        # Every box must favour its own class over other classes centred nearby.
-        for icon in row:
+        def box(icon):
+            return (icon.x-icon.width/2., icon.y-icon.height/2.,
+                    icon.x+icon.width/2., icon.y+icon.height/2.)
+
+        def wins_local_class(icon):
             for label, height, width, response in responses:
                 if label == icon.label:
                     continue
@@ -156,5 +155,34 @@ class TemplateMatcher:
                 x1 = min(response.shape[1], math.ceil(x + icon.width/4.))
                 y1 = min(response.shape[0], math.ceil(y + icon.height/4.))
                 if x0 < x1 and y0 < y1 and response[y0:y1, x0:x1].max() >= icon.score:
-                    return ()
-        return tuple(row)
+                    return False
+            return True
+
+        retained = []
+        for label in OBJECTS:
+            kept = []
+            for icon in sorted(candidates[label], key=lambda d: d.score, reverse=True):
+                if any(_iou(box(icon), box(other)) > .3 for other in kept):
+                    continue
+                if wins_local_class(icon):
+                    kept.append(icon)
+                if len(kept) == 8:
+                    break
+            if not kept:
+                return ()
+            retained.append(kept)
+
+        best_row, best_score = (), -math.inf
+        for group in product(*retained):
+            row = sorted(group, key=lambda icon: icon.x)
+            gaps = [right.x-left.x for left, right in zip(row, row[1:])]
+            width = float(np.median([icon.width for icon in row]))
+            height = float(np.median([icon.height for icon in row]))
+            if (not all(width <= gap <= 2.4*width for gap in gaps)
+                    or max(gaps) > 1.45*min(gaps)
+                    or np.ptp([icon.y for icon in row]) > .30*height):
+                continue
+            score = sum(icon.score for icon in row)
+            if score > best_score:
+                best_row, best_score = tuple(row), score
+        return best_row

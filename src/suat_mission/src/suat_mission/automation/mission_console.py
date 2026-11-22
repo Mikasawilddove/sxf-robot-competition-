@@ -22,7 +22,7 @@ def discard_pending_input():
 
 def main(argv=None, *, entered_at=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--scope', choices=('cake-only', 'full'), required=True)
+    parser.add_argument('--scope', choices=('full',), default='full')
     parser.add_argument('--prepare-timeout', type=float, default=120.0,
                         help='seconds allowed for read-only mission preparation')
     parser.add_argument('--report-timeout', type=float, default=660.0,
@@ -39,7 +39,7 @@ def main(argv=None, *, entered_at=None):
     from std_msgs.msg import String
     from suat_mission.automation.start_console import SingleEnterConsole
 
-    if entered_at is None:
+    if entered_at is None and not rospy.core.is_initialized():
         rospy.init_node('suat_mission_console', anonymous=True)
     console = SingleEnterConsole(args.scope)
     preparation_id = uuid.uuid4().hex
@@ -107,6 +107,8 @@ def main(argv=None, *, entered_at=None):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         if report.get('recording_or_stop_error') or report.get('stop_error'):
             return 2
+        if report.get('execution_completed') and report.get('status') in ('completed','partial'):
+            return 0
         return {'completed': 0, 'partial': 1}.get(report.get('status'), 2)
     except KeyboardInterrupt:
         publish({'command': 'stop'})

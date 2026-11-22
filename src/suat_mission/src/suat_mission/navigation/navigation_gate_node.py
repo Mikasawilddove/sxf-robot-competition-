@@ -2,6 +2,7 @@
 """Isolated navigation output: initially no /cmd_vel publisher, explicit leased arm."""
 import json
 import math
+from copy import copy
 from pathlib import Path
 import threading
 import time
@@ -15,16 +16,16 @@ import tf2_ros
 from actionlib_msgs.msg import GoalStatusArray
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
-from map_msgs.msg import OccupancyGridUpdate
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 from std_srvs.srv import Trigger, TriggerResponse
 
 from suat_mission.navigation.navigation_gate import (
-    NavigationGate, blocked_footprint_cell, goal_is_free, motion_bounds_fault, navigation_clients_fault,
+    NavigationGate, goal_is_free, motion_bounds_fault, navigation_clients_fault,
 )
-from suat_mission.navigation.path_tracker import BRAKING_LATENCY_S, PathTracker, braking_arc, braking_speed
+from suat_mission.navigation.path_tracker import PathTracker
 from suat_mission.navigation.navigation_map import load_binding, verify_map
+from suat_mission.navigation.classification_contour import ClassificationContour
 from suat_mission.navigation.pickup_keepout import KEEP_OUT_FILE, PLANNING_MAP_TOPIC, PickupKeepout
 from suat_mission.navigation.navigation_profiles import speed_profile, path_travel_fault
 from suat_mission.navigation.corner_egress import (
@@ -78,12 +79,14 @@ class Node:
         self.binding = load_binding(Path(rospy.get_param('~workspace_root')))
         self.workspace_root = Path(rospy.get_param('~workspace_root'))
         self.keepout = None
+        self.table_contour = None
         self.keepout_file = rospy.get_param('~keepout_file',KEEP_OUT_FILE)
         self.planning_map_pub = None
         self.map_xy = self.map_pose = None
         self.route = None
         if rospy.get_param('~mission_keepout',False):
             self.keepout = PickupKeepout.load(self.workspace_root,self.binding,self.keepout_file)
+            self.table_contour = ClassificationContour.load(self.workspace_root,self.binding)
             self.keepout_radius = float(rospy.get_param('/move_base/global_costmap/robot_radius',.20)) + float(
                 rospy.get_param('/move_base/global_costmap/footprint_padding',.02))
             if not math.isfinite(self.keepout_radius) or self.keepout_radius<=0:
@@ -98,22 +101,20 @@ class Node:
         self.state_pub = rospy.Publisher('/suat/navigation/state', String, queue_size=1, latch=True)
         self.subs = [
             rospy.Subscriber('/suat/navigation/heartbeat', String, self.heartbeat, queue_size=1),
-            rospy.Subscriber('/scan', LaserScan, self.on_scan, queue_size=1),
             rospy.Subscriber('/odom', Odometry, self.on_odom, queue_size=1),
-            rospy.Subscriber('/map', OccupancyGrid, self.on_map, queue_size=1),
-            rospy.Subscriber('/move_base/local_costmap/costmap', OccupancyGrid, self.on_local_map, queue_size=1),
-            rospy.Subscriber('/move_base/local_costmap/costmap_updates', OccupancyGridUpdate, self.on_local_update, queue_size=1),
-            rospy.Subscriber('/move_base/status', GoalStatusArray, self.on_goals, queue_size=1)]
+            rospy.Subscriber('/map', OccupancyGrid, self.on_map, queue_size=1)]
         if not self.path_control:
             self.subs.extend([
+                rospy.Subscriber('/scan', LaserScan, self.on_scan, queue_size=1),
+                rospy.Subscriber('/move_base/status', GoalStatusArray, self.on_goals, queue_size=1),
                 rospy.Subscriber('/suat/navigation/raw_cmd_vel', Twist, self.command, 'raw', queue_size=1),
                 rospy.Subscriber('/suat/navigation/smoothed_cmd_vel', Twist, self.command, 'smooth', queue_size=1)])
         self.services = [rospy.Service('~arm', Trigger, self.arm),
                          rospy.Service('~follow_path', Trigger, self.follow_path),
-                         rospy.Service('~replan_snapshot', Trigger, self.replan_snapshot),
                          rospy.Service('~stop', Trigger, self.stop),
-                         rospy.Service('~release', Trigger, self.release),
-                         rospy.Service('~begin_a_egress', Trigger, self.begin_a_egress)]
+                         rospy.Service('~release', Trigger, self.release)]
+        if not self.path_control:
+            self.services.append(rospy.Service('~begin_a_egress', Trigger, self.begin_a_egress))
         self.worker = threading.Thread(target=self.loop, daemon=True)
         self.monitor = threading.Thread(target=self.monitor_health, daemon=True)
         self.worker.start()
@@ -189,8 +190,12 @@ class Node:
         try:
             raw_grid = grid = verify_map(msg, self.binding)
             if self.keepout is not None:
+                if self.table_contour is not None:
+                    raw_grid=grid=self.table_contour.apply(grid)
                 grid=self.keepout.mask(grid)
-                planning=OccupancyGrid(header=msg.header,info=msg.info,data=grid['data'])
+                info=copy(msg.info)
+                info.resolution,info.width,info.height=grid['resolution'],grid['width'],grid['height']
+                planning=OccupancyGrid(header=msg.header,info=info,data=grid['data'])
                 self.planning_map_pub.publish(planning)
             fault = None
         except Exception as exc:
@@ -246,7 +251,13 @@ class Node:
         clients_fault = navigation_clients_fault(pubs,self.owner)
         if clients_fault:
             return clients_fault
-        for name, item, frame in (('scan', self.scan, 'laser_frame'), ('odom', self.odom, 'odom')):
+        streams = [('odom', self.odom, 'odom')]
+        # The formal path controller uses lidar through AMCL and the planning
+        # map.  A missing or self-occluded scan is not an execution obstacle and
+        # therefore cannot revoke an already accepted route.
+        if not self.path_control:
+            streams.insert(0, ('scan', self.scan, 'laser_frame'))
+        for name, item, frame in streams:
             if item is None or now-item[0] > .4 or not -.1 <= ros_now-item[1] <= .5 or item[2].lstrip('/') != frame:
                 return 'stale_or_invalid_' + name
         if not all(math.isfinite(v) for v in self.odom[3:]):
@@ -255,10 +266,11 @@ class Node:
             return 'odometry_exceeds_configured_speed'
         if self.tf_fault or now-self.tf_at > .5:
             return self.tf_fault or 'TF_check_expired'
-        if self.goals is None or now-self.goals[0] > 1.0:
-            return 'move_base_status_expired'
-        if (require_idle or self.path_control) and self.goals[1]:
-            return 'existing_active_goal'
+        if not self.path_control:
+            if self.goals is None or now-self.goals[0] > 1.0:
+                return 'move_base_status_expired'
+            if require_idle and self.goals[1]:
+                return 'existing_active_goal'
         if require_still and (self.still_since is None or now-self.still_since < .5):
             return 'base_not_stationary'
         return None
@@ -463,8 +475,6 @@ class Node:
                         or sum(math.dist(a,b) for a,b in zip(points,points[1:]))>8.):
                     raise ValueError('invalid or stale verified navigation path')
                 now=time.monotonic()
-                if self.local_grid is None or now-self.local_grid_at>1.5:
-                    raise ValueError('live local costmap unavailable')
                 radius=float(rospy.get_param('/move_base/global_costmap/robot_radius',.20))+float(
                     rospy.get_param('/move_base/global_costmap/footprint_padding',.02))
                 if not math.isfinite(radius) or radius<=0:
@@ -484,32 +494,30 @@ class Node:
                 odom=self.odom[5:8]
                 contact_end=None
                 walls={}
-                reference=None
+                footprints = self.saved_map_footprints(radius, keepout_radius)
+                if (self.keepout is not None and self.keepout.on_corrected_west_side(origin)
+                        and self.keepout.distance(origin) <= keepout_radius):
+                    segments = [origin[:2], *points[1:]]
+                    if (self.keepout.on_corrected_west_side(goal)
+                            and self.keepout.distance(goal) <= keepout_radius):
+                        clear = (self.keepout.raster_distance(origin) > keepout_radius
+                                 and all(self.keepout.raster_segment_clear(a, b, keepout_radius)
+                                         for a, b in zip(segments, segments[1:])))
+                    else:
+                        clear = self.keepout.departure_path_clear(
+                            segments, keepout_radius, allow_initial=True)
+                    if not clear:
+                        raise ValueError('path does not clear the measured west brick edge from the actual pose')
+                    footprints = ((self.raw_map_grid, radius),)
                 if any(not goal_is_free(grid,*origin[:2],radius=map_radius)
-                       for grid,map_radius in self.saved_map_footprints(radius,keepout_radius)):
-                    if loaded_radius is not None:
-                        raise ValueError('start footprint is blocked with the left payload')
+                       for grid,map_radius in footprints):
                     contact_end=spec['contact_end']
                     if len(contact_end)!=2 or math.dist(origin[:2],contact_end)>.65:
                         raise ValueError('no bounded contact prefix')
                     proof=contact_path(self.map_grid,origin,[contact_end],radius,_cache=walls)
                     if not proof['escaped_initial_overlap']:
                         raise ValueError('path prefix does not clear original wall contact')
-                    mg=self.map_grid
-                    g=self.local_grid
-                    ox,oy=g['origin']; r=g['resolution']
-                    cells=set()
-                    for i,j in walls['walls']:
-                        point=(mg['origin'][0]+(i+.5)*mg['resolution'],
-                               mg['origin'][1]+(j+.5)*mg['resolution'])
-                        x,y=self.local_point(point,origin,odom)
-                        cells.add((math.floor((x-ox)/r),math.floor((y-oy)/r)))
-                    reference=(ox,oy,r,cells)
-                    contact_path(g,self.local_point(origin,origin,odom),
-                                 [self.local_point(contact_end,origin,odom)],radius,
-                                 reference,static_contact=True)
-                tracker=PathTracker(points,goal[2],xy,angle,self.speed,contact_end,
-                                    board_terminal_stop=spec.get('board_terminal_stop') is True)
+                tracker=PathTracker(points,goal[2],xy,angle,self.speed,contact_end)
                 token=self.gate.arm(now)
                 try:
                     self.pub=rospy.Publisher('/cmd_vel',Twist,queue_size=1,latch=False)
@@ -521,7 +529,7 @@ class Node:
                 self.route={'id':uuid.uuid4().hex,'status':'ACTIVE','error':None,'at':now,
                             'tracker':tracker,'radius':radius,'origin':origin,'odom_origin':odom,
                             'central_keepout_radius_m':keepout_radius,
-                            'walls':walls,'reference':reference,'local_frame':self.local_frame,
+                            'walls':walls,
                             'contact':contact_end is not None,'moving':False,'peak_mps':0.,
                             'reversals':0,'last_turn':0}
                 return TriggerResponse(True,json.dumps({'token':token,'route_id':self.route['id'],
@@ -538,70 +546,6 @@ class Node:
         c,s=math.cos(rotation),math.sin(rotation)
         return (odom_pose[0]+c*dx-s*dy,odom_pose[1]+s*dx+c*dy)
 
-    def terminal_clearance_wait(self, route, block, now):
-        tracker=route['tracker']
-        hold=route.get('terminal_recheck')
-        if block is not None:
-            route['blocked_footprint']=block
-            if (not tracker.position_reached or block['source']!='live_costmap'
-                    or block['value']!=100 or (hold is not None and hold['resumed'])):
-                raise ValueError('path footprint blocked in '+block['source'])
-            if hold is None:
-                hold=route['terminal_recheck']={'started':now,'resumed':False}
-            hold.update(clear_updates=0,grid_at=self.local_grid_at)
-        if hold is None or hold['resumed']:
-            return False
-        if now-hold['started']>=TERMINAL_RECHECK_TIMEOUT_S:
-            raise ValueError('terminal footprint did not clear while stopped')
-        if (block is None and self.local_grid_at>hold['grid_at']
-                and self.still_since is not None and self.local_grid_at>=self.still_since
-                and self.local_grid_at>hold['started']):
-            hold['grid_at']=self.local_grid_at
-            hold['clear_updates']+=1
-            if hold['clear_updates']>=2:
-                hold['resumed']=True
-        tracker.v=tracker.w=0.
-        return True
-
-    def preview_terminal_speed(self, pose, odom, v, w, radius, keepout_radius):
-        """Slow the commanded arc while there is still room to brake."""
-        previous=pose[:2]
-        for point in braking_arc(pose,v,w,self.egress_accel,latency=2*BRAKING_LATENCY_S):
-            local=self.local_point(point,pose,odom)
-            if (not goal_is_free(self.local_grid,*local,radius=radius)
-                    or any(not goal_is_free(grid,*point,radius=map_radius)
-                           for grid,map_radius in self.saved_map_footprints(radius,keepout_radius))
-                    or (self.keepout is not None and not self.keepout.segment_clear(previous,point,keepout_radius))):
-                return min(v,braking_speed(math.dist(pose[:2],previous),self.egress_accel))
-            previous=point
-        return v
-
-    def near_scan_evidence(self, now):
-        scan = self.scan_msg
-        if scan is None or now-self.scan[0] > .4:
-            return {'state': 'no fresh scan'}
-        try:
-            transform = self.buffer.lookup_transform(
-                'base_footprint', scan.header.frame_id, rospy.Time(0)).transform
-        except tf2_ros.TransformException:
-            return {'state': 'laser transform unavailable'}
-        p, q = transform.translation, transform.rotation
-        yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
-        hits = []
-        for index, distance in enumerate(scan.ranges):
-            if not math.isfinite(distance) or not scan.range_min <= distance <= scan.range_max:
-                continue
-            angle = yaw + scan.angle_min + index*scan.angle_increment
-            x = p.x + distance*math.cos(angle)
-            y = p.y + distance*math.sin(angle)
-            radius = math.hypot(x,y)
-            if radius <= .35:
-                hits.append((radius, x, y, index))
-        hits.sort()
-        return {'stamp_s': self.scan[1], 'height_m': p.z, 'near_hit_count': len(hits),
-                'nearest_hits': [{'radius_m': radius, 'base_xy_m': [x,y], 'beam': index}
-                                 for radius,x,y,index in hits[:32]]}
-
     def route_output(self, now):
         route=self.route
         if not route or route['status']!='ACTIVE':
@@ -612,55 +556,15 @@ class Node:
                 raise ValueError(fault or self.gate.reason)
             if self.gate.sequence<0:
                 return self.gate.departure_output(now,0.)
-            if (self.local_grid is None or self.local_frame!=route['local_frame']
-                    or now-self.local_grid_at>1.5):
-                raise ValueError('live local costmap expired')
             pose=self.map_pose
-            odom=self.odom[5:8]
             radius=route['radius']
-            keepout_radius=route['central_keepout_radius_m']
-            local=self.local_point(pose,pose,odom)
-            route['contact'] = route['contact'] and (
-                not goal_is_free(self.map_grid,*pose[:2],radius=radius)
-                or not goal_is_free(self.local_grid,*local,radius=radius))
+            route['contact'] = route['contact'] and not goal_is_free(
+                self.map_grid,*pose[:2],radius=radius)
             tracker=route['tracker']
             measured_v,measured_w=self.odom[3:5]
             dt=min(.10,now-route['at'])
             route['at']=now
             v,w=tracker.command(pose,measured_w,dt,route['contact'],measured_v=measured_v)
-            if v>0. and tracker.near_goal and not route['contact']:
-                v=tracker.v=self.preview_terminal_speed(pose,odom,v,w,radius,keepout_radius)
-            # Check the commanded and measured braking arcs against both maps.
-            # The original contact reference expires as soon as the body clears.
-            block=None
-            for arc_source,speed,turn in (('commanded',v,w),('measured',measured_v,measured_w)):
-                arc=braking_arc(pose,speed,turn,self.egress_accel)
-                local_arc=[self.local_point(point,pose,odom) for point in arc]
-                if route['contact']:
-                    contact_path(self.map_grid,route['origin'],[pose,*arc],radius,_cache=route['walls'])
-                    contact_path(self.local_grid,self.local_point(route['origin'],route['origin'],route['odom_origin']),
-                                 [local,*local_arc],radius,route['reference'],static_contact=True,
-                                 _cache=route.setdefault('local_walls',{}))
-                else:
-                    maps=[('saved_map',grid,[pose,*arc],map_radius)
-                          for grid,map_radius in self.saved_map_footprints(radius,keepout_radius)]
-                    maps.append(('live_costmap',self.local_grid,[local,*local_arc],radius))
-                    for source,grid,path,check_radius in maps:
-                        for point in path:
-                            cell=blocked_footprint_cell(grid,*point[:2],check_radius)
-                            if cell is not None:
-                                cell.update(source=source,arc=arc_source,point_xy=list(point[:2]),
-                                            grid_frame=(self.local_frame if source=='live_costmap' else 'map'),
-                                            pose_map=list(pose),linear_mps=speed,angular_radps=turn)
-                                if (block is None or source=='saved_map'
-                                        or (block['source']!='saved_map' and cell['value']!=100)):
-                                    block=cell
-                                break
-                if self.keepout is not None and any(not self.keepout.segment_clear(a,b,keepout_radius)
-                        for a,b in zip([pose,*arc],arc)):
-                    raise ValueError('planned motion enters central pickup keepout')
-            if self.terminal_clearance_wait(route,block,now):
-                return self.gate.departure_output(now,0.)
             if tracker.arrived(pose,measured_v,measured_w):
                 route['status']='COMPLETED'
                 self.gate.stop('path_arrived')
@@ -677,27 +581,8 @@ class Node:
             return v,w
         except Exception as exc:
             route.update(status='FAILED',error=str(exc),failed_at=now)
-            self.gate.stop('field_path_blocked')
-            block = route.get('blocked_footprint')
-            if (block and block['source']=='live_costmap'
-                    and str(exc) in ('path footprint blocked in live_costmap',
-                                     'terminal footprint did not clear while stopped')):
-                block['odom_pose_at_stop'] = list(self.odom[5:8])
-                block['near_scan'] = self.near_scan_evidence(now)
+            self.gate.stop('field_path_control_fault')
             return 0.,0.
-
-    def replan_snapshot(self, request):
-        with self.lock:
-            now = time.monotonic()
-            if not self.owner_request(request):
-                return TriggerResponse(False, 'only the navigation owner may request a replan')
-            if (self.gate.state != 'DISARMED' or self.pub is not None
-                    or self.health(require_still=True, require_idle=True)
-                    or self.local_grid is None or now - self.local_grid_at > 1.5):
-                return TriggerResponse(False, 'stopped navigation snapshot is not ready')
-            snapshot = dict(grid=self.local_grid, grid_at=self.local_grid_at,
-                            frame=self.local_frame, pose=self.map_pose, odom=self.odom[5:8])
-            return TriggerResponse(True, json.dumps(snapshot))
 
     def pause_for_near_echo(self, state, blocks, now, scan_pose):
         scan_stamp = self.scan[1]
@@ -905,14 +790,16 @@ class Node:
                         'workspace_root':str(Path(__file__).resolve().parents[5]),
                         'mission_keepout':self.keepout is not None,
                         'keepout_file':self.keepout_file,
-                        'active_goal':None if self.goals is None else self.goals[1],
-                        'board_terminal_stop': True, 'stop_replan_geometry': True,
-                        'live_stop_scan_evidence': True,
-                        'fixed_fast_path_tracking': self.path_control,
+                        'active_goal':(
+                            self.route is not None and self.route.get('status') == 'ACTIVE'
+                            if self.path_control
+                            else None if self.goals is None else self.goals[1]),
+                        'continuous_station_heading': True,
+                        'execution_obstacle_policy': 'fixed_map_plan_only',
                         'loaded_footprint_routes': self.path_control,
                         'health': self.health(), 'route': None if self.route is None else {
-                            key:self.route.get(key) for key in ('id','status','error','moving','peak_mps','reversals','radius',
-                                'central_keepout_radius_m','blocked_footprint','terminal_recheck')},
+                            key:self.route.get(key) for key in ('id','status','error','moving','peak_mps',
+                                'reversals','radius','central_keepout_radius_m')},
                         'egress':None if self.egress is None else {
                             'id':self.egress['id'], 'status':self.egress['status'], 'distance_m':self.egress['distance'],
                              'error':self.egress['error'],

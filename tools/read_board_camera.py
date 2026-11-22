@@ -18,11 +18,11 @@ def read_formal_station(args):
     from suat_mission.automation.serial_mission import SerialMissionRuntime, resolve_serial_config
 
     root = args.workspace_root
-    config_path = root / 'src/suat_mission/config/mission.yaml'
+    config_path = root / 'src/suat_mission/config/mission_full.yaml'
     config = resolve_serial_config(yaml.safe_load(config_path.read_text(encoding='utf-8')), root)
     station = 'Classification_area__' + args.station
-    if args.station not in {candidate['id'] for candidate in config.get('board_station_candidates', ())}:
-        raise ValueError('station does not belong to the selected map: ' + args.station)
+    if args.station != config['board_station']['id']:
+        raise ValueError('expected the compensated recorded station: ' + config['board_station']['id'])
     args.output.mkdir(parents=True, exist_ok=False)
     config['run_directory'] = str(args.output)
     rospy.init_node('suat_formal_board_check', anonymous=True)

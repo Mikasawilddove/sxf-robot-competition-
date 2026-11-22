@@ -15,6 +15,32 @@ from suat_mission.navigation.start_pose import read_start_pose, validate_start_p
 SORTING = ('Sorting_W', 'Sorting_S', 'Sorting_E', 'Sorting_N')
 COLLECTION = ('Collection_A', 'Collection_B', 'Collection_C', 'Collection_D')
 STATIONS = ('Start_A', 'Classification_area', *SORTING, *COLLECTION)
+PICKUP_OBSERVATION_TOLERANCE_M = .08
+PICKUP_TRACKING_TOLERANCE_M = .04
+
+
+def coarse_observation_arrival(report, pickup_station):
+    """A stopped pickup leg may hand accuracy over to camera correction.
+
+    This is deliberately not a generic navigation-success rule.  A real motion
+    goal must have been issued, and the only velocity owner must have stopped
+    and released its output.  The following object observation decides whether
+    this pose is useful; a missing cake is corrected from the visible front row
+    or causes the next recorded pickup station to be tried.
+    """
+    return bool(pickup_station and report.get('motion_goal_sent')
+                and report.get('stationary') and report.get('output_released')
+                and report.get('final_error_m', math.inf) <= PICKUP_OBSERVATION_TOLERANCE_M
+                and report.get('final_yaw_error_rad', math.inf) <= .12
+                and report.get('error') in (None, 'navigation deadline reached',
+                    'arrival, stationary odometry or output release was not confirmed')
+                and not any(report.get(key) for key in
+                            ('stop_error', 'release_error', 'cleanup_error', 'heartbeat_error')))
+
+
+def recoverable_navigation_target(name, candidate, holding, object_id):
+    """Normal station rejection never owns the whole mission lifecycle."""
+    return bool(candidate or (holding and object_id and name.startswith('Collection_')))
 
 
 def read_json(path):

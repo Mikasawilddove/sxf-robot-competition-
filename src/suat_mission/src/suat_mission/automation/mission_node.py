@@ -28,15 +28,18 @@ from suat_mission.vision.perception import COCO_IDS, Detection, OBJECTS
 from suat_mission.contracts import ActionResult, Outcome
 from suat_mission.observations import decode_scene, decode_placement
 from suat_mission.automation.run_gate import RunGate
-from suat_mission.navigation.navigation_ros import (
-    Navigator, NavigationPlanError, RosNavigationTransport, snapshot_footprint_clear,
-)
+from suat_mission.navigation.navigation_ros import Navigator, NavigationPlanError, RosNavigationTransport
 from suat_mission.automation.scope import scope_from_config
 from suat_mission.automation.readiness import inspect_config, validate_board_configuration
 from suat_mission.automation.run_record import RunRecorder, file_identity
 from suat_mission.navigation.navigation_map import load_binding
 from suat_mission.automation.resource_binding import validate_waypoint_binding
 from suat_mission.navigation.map_identity import map_identity
+from suat_mission.navigation.pickup_keepout import is_pickup_station
+from suat_mission.navigation.stations import (
+    coarse_observation_arrival,
+    recoverable_navigation_target,
+)
 
 
 class RosRobot:
@@ -477,12 +480,12 @@ class RosRobot:
     def navigate(self, name, remaining, context):
         return self._execute(context, 'navigate', lambda: self._navigate(name, remaining))
 
-    def _before_navigation(self, name, *, keep_view=False):
+    def _before_navigation(self, name):
         pass
 
     def _navigate(self, name, remaining, *, forward_m=None, payload_outer_radius_mm=None,
                   payload_lowest_overhang_mm=None):
-        from suat_mission.navigation.pickup_keepout import is_pickup_station
+        from suat_mission.navigation.pickup_keepout import is_pickup_station, pickup_station_goal
         from suat_mission.navigation.navigation_budget import NavigationBudget
         from suat_mission.navigation.navigation_gate import goal_is_free, goal_check_radius
         started = time.monotonic()
@@ -495,64 +498,67 @@ class RosRobot:
                      or name in self.scope.sorting_points)
         actual_pose = navigator.pose()
         grid = navigator.grid()
-        replan_snapshot, navigator.replan_snapshot = getattr(navigator, 'replan_snapshot', None), None
         pickup_view_grid = None
         if forward_m is None:
             goal = list(self.points[name])
         else:
-            if replan_snapshot is None or not math.isfinite(forward_m) or forward_m <= 0.:
-                return ActionResult(self.active_context, Outcome.UNREACHABLE,
-                                    'no positive pickup correction with fresh stopped clearance')
-            actual_pose = replan_snapshot['pose']
             x, y, yaw = actual_pose
-            pickup_view_grid = navigator.grid(include_keepout=False)
-            radius = max(navigator.radius, payload_outer_radius_mm / 1000. + navigator.footprint_padding)
-            body_reserve = goal_check_radius(radius, precise_pickup=True)
-            travel = 0.
             goal = None
-            for index in range(math.ceil(forward_m/.005)+1):
-                distance = min(forward_m, index*.005)
+            pickup_view_grid = navigator.grid(include_keepout=False)
+            body_reserve = goal_check_radius(navigator.radius, precise_pickup=True)
+            # Short straight increments are checked before making one plan.
+            for i in range(math.floor(min(forward_m, .045) / .005), 2, -1):
+                distance = .005 * i
                 point = [x + distance*math.cos(yaw), y + distance*math.sin(yaw), yaw]
-                if (navigator.keepout is None
-                        or not navigator.keepout.segment_clear(actual_pose, point, body_reserve)
-                        or not goal_is_free(grid, *point[:2], radius=radius)
-                        or not goal_is_free(pickup_view_grid, *point[:2], radius=goal_check_radius(radius))
-                        or not snapshot_footprint_clear(replan_snapshot, *point[:2], radius)):
+                if (navigator.keepout is not None
+                        and navigator.keepout.pickup_approach_clear(actual_pose, point, body_reserve)
+                        and goal_is_free(grid, *point[:2], radius=navigator.radius)
+                        and goal_is_free(pickup_view_grid, *point[:2], radius=goal_check_radius(navigator.radius))):
+                    goal = point
                     break
-                goal, travel = point, distance
-            if travel <= float(self._param('base_alignment_tolerance_m', .01)):
+            if goal is None:
                 return ActionResult(self.active_context, Outcome.UNREACHABLE,
-                                    'no usable forward correction with current clearance')
+                                    'no forward pickup adjustment with map and keepout clearance')
         item = {'name': name, 'pose': goal}
         sink = getattr(self, 'navigation_evidence_sink', None)
         try:
+            pickup_station=is_pickup_station(navigator.keepout,name)
+            if pickup_station and forward_m is None:
+                recorded=list(goal)
+                backoff=0.
+                if name != 'Sorting_W':
+                    reserve=goal_check_radius(navigator.radius,precise_pickup=True)
+                    try:
+                        item['pose'],backoff=pickup_station_goal(navigator.keepout,recorded,reserve,
+                            lambda pose: goal_is_free(grid,*pose[:2],radius=reserve))
+                    except ValueError as exc:
+                        raise NavigationPlanError(str(exc),{'recorded_goal_pose':recorded}) from exc
             plan = navigator.plan(actual_pose, item['pose'], grid,
-                                  pickup_station=is_pickup_station(navigator.keepout,name),
+                                  pickup_station=pickup_station,
                                   pickup_view_grid=pickup_view_grid,
                                   payload_outer_radius_mm=payload_outer_radius_mm,
                                   payload_lowest_overhang_mm=payload_lowest_overhang_mm,
-                                  replan_snapshot=replan_snapshot)
+                                  align_goal_yaw=forward_m is None)
+            if pickup_station and forward_m is None:
+                plan['pickup_station_stop']={'recorded_goal_pose':recorded,
+                    'planned_goal_pose':item['pose'],'backoff_m':backoff}
         except NavigationPlanError as exc:
             report={'passed':False,'phase':'planning','target':item,'first_failure_stage':'planning',
                     'actual_pose':actual_pose,'leg_elapsed_s':time.monotonic()-started,
                     'error':str(exc),'rejected_plan':exc.plan,
                     'motion_goal_sent':False,'output_lease_opened':False}
-            if replan_snapshot is not None:
-                report['replan_grid_at'] = replan_snapshot['grid_at']
             self.last_navigation_result=report
             if sink is not None:sink(report)
-            if forward_m is not None:
-                return ActionResult(self.active_context, Outcome.UNREACHABLE,
-                                    'no pickup view adjustment: '+str(exc))
-            if payload_outer_radius_mm is not None:
+            recoverable_target = recoverable_navigation_target(
+                name, candidate, self.holding, self.active_context.object_id)
+            if recoverable_target and self.holding:
                 self.serial_runtime.event('left_carry_blocked', object_id=self.active_context.object_id,
                                           station=name, reason=str(exc))
-                return ActionResult(self.active_context, Outcome.UNREACHABLE, 'loaded route not issued: '+str(exc))
-            if candidate and str(exc) in NavigationPlanError.STATION_ERRORS:
+            if recoverable_target:
                 return ActionResult(self.active_context, Outcome.UNREACHABLE,
-                                    'no motion issued; candidate station plan refused: '+str(exc))
+                                    'no motion issued; recoverable station plan refused: '+str(exc))
             raise MissionError('navigate '+name+': '+str(exc)) from exc
-        self._before_navigation(name, keep_view=forward_m is not None)
+        self._before_navigation(name)
         plan['timeout_s'] = min(plan['timeout_s'], self.nav_timeout, float(remaining))
         with self.command_lock:
             self._ensure_running()
@@ -565,20 +571,29 @@ class RosRobot:
                 report = navigator.execute_leg(
                     item, plan, context=self.active_context, phase='align', budget=budget,
                     xy_tolerance=float(self._param('base_alignment_tolerance_m', .01)), yaw_tolerance=.05)
-                report.update(cake_view_adjustment=True, requested_forward_m=forward_m,
+                report.update(pickup_view_adjustment=True, requested_forward_m=forward_m,
                               planned_forward_m=math.dist(actual_pose[:2], goal[:2]))
             report['action_elapsed_s'] = time.monotonic()-started
             self.last_navigation_result = report
-            if sink is not None:
-                sink(report)
             empty_candidate = candidate and not self.holding and not self.active_context.object_id
             transport_blocked = (self.holding and self.active_context.object_id
                                  and name.startswith('Collection_'))
+            pickup_coarse = coarse_observation_arrival(
+                report, is_pickup_station(navigator.keepout, name))
+            if pickup_coarse:
+                report['coarse_observation_arrival'] = True
+            if sink is not None:
+                sink(report)
+            if pickup_coarse:
+                return ActionResult(self.active_context, Outcome.CONFIRMED,
+                                    json.dumps(report, ensure_ascii=True))
             if ((empty_candidate or transport_blocked)
                     and navigator.can_try_next_station(report,self.active_context)):
                 self._ensure_running()
                 return ActionResult(self.active_context, Outcome.UNREACHABLE, json.dumps(report))
-            outcome = Outcome.CONFIRMED if report['passed'] else Outcome.FAILED
+            outcome = (Outcome.CONFIRMED if report['passed'] else
+                       Outcome.UNREACHABLE if report.get('stationary') and report.get('output_released') else
+                       Outcome.FAILED)
             return ActionResult(self.active_context, outcome, json.dumps(report, ensure_ascii=True))
         finally:
             with self.command_lock:
@@ -666,30 +681,12 @@ class SerialRosRobot(RosRobot):
         if rospy.is_shutdown() or self.stop_event.is_set() or not self.preparation_permitted():
             raise MissionError('preparation was stopped')
 
-    def _pickup_view(self):
-        runtime = self.serial_runtime
-        pose = runtime.geometry.values.get('cake_pickup_view_left_mm')
-        if not pose or not self._param('cake_grid_pitch_mm'):
-            return pose, None
-        empty = self._param('left_empty_travel_clearance') or {}
-        if empty.get('pose_mm') == pose and float(empty.get('outer_radius_mm') or 0.) > 0:
-            return pose, float(empty['outer_radius_mm'])
-        # At the previously measured left carry pose the empty arm fits
-        # inside the same envelope, with the payload removed.
-        left_carry_pose = runtime.config.get('cake_left_view_pose_mm')
-        loaded = self._left_payload_clearance('cake')
-        if (left_carry_pose and isinstance(loaded, dict)
-                and loaded.get('pose_mm') == left_carry_pose
-                and float(loaded.get('outer_radius_mm') or 0.) > 0):
-            return left_carry_pose, float(loaded['outer_radius_mm'])
-        return pose, None
-
     def prepare_observation(self, kind):
         self._require_stopped_base()
         if kind != 'objects':
             return
         runtime = self.serial_runtime
-        left_view, _ = self._pickup_view()
+        left_view = runtime.geometry.values.get('cake_pickup_view_left_mm')
         if not self._pickup_prepared or left_view is not None:
             deadline = min(self.deadline, time.monotonic()+float(self._param('action_timeout',60.)))
             runtime.prepare_empty_observation(
@@ -717,7 +714,7 @@ class SerialRosRobot(RosRobot):
             received = True
             yield scene
 
-    def _cake_view_reference(self):
+    def _pickup_view_reference(self):
         now = time.monotonic()
         max_age = float(self._param('observation_max_age', 2.))
         geometry = self.serial_runtime.geometry
@@ -742,27 +739,27 @@ class SerialRosRobot(RosRobot):
                 return dict(conservative, row_scene_versions=[older_version, version])
         return None
 
-    def align_cake_view(self, station, *, context):
+    def _cake_view_reference(self):
+        """Compatibility alias for older single-cake callers."""
+        return self._pickup_view_reference()
+
+    def align_pickup_view(self, station, *, context):
         def align():
             self._require_stopped_base()
             runtime = self.serial_runtime
-            correction = self._cake_view_reference()
+            correction = self._pickup_view_reference()
             if correction is None:
                 return ActionResult(context, Outcome.UNREACHABLE, 'no consistent front row in fresh stopped views')
-            pose, radius_mm = self._pickup_view()
-            if (radius_mm is None or runtime.held is not None or runtime.session.pump_may_be_on
-                    or math.dist(runtime.arm_pose, pose) > runtime.session.correction_tolerance_mm):
-                return ActionResult(context, Outcome.UNREACHABLE, 'left view travel footprint unavailable')
-            runtime.event('cake_view_correction', station=station, retained_arm_pose_mm=pose, **correction)
-            distance_m = correction['requested_forward_mm']/1000.
-            if distance_m <= 0.:
-                return ActionResult(context, Outcome.UNREACHABLE, 'front row indicates no further advance')
-            navigator = self._get_navigator()
-            if not navigator.wait_for_transport_replan({}, context.deadline):
-                return ActionResult(context, Outcome.UNREACHABLE, 'no fresh stopped costmap for pickup correction')
+            runtime.event('pickup_view_correction', station=station, **correction)
+            distance_mm = min(correction['requested_forward_mm'],
+                              float(self._param('max_base_adjustment_mm', 100.)))
             return self._navigate(station+'__cake_view', context.deadline-time.monotonic(),
-                                  forward_m=distance_m, payload_outer_radius_mm=radius_mm)
+                                  forward_m=distance_mm/1000.)
         return self._execute(context, 'navigate', align)
+
+    def align_cake_view(self, station, *, context):
+        """Compatibility alias; cake and ordinary blocks share first-row correction."""
+        return self.align_pickup_view(station, context=context)
 
     def set_deadline(self,value):
         super().set_deadline(value)
@@ -799,24 +796,17 @@ class SerialRosRobot(RosRobot):
             raise MissionError('base stop and released navigation required before observation or manipulation')
         self._ensure_running()
 
-    def _fits_travel_footprint(self, clearance, pose):
-        radius = clearance.get('outer_radius_mm') if isinstance(clearance, dict) else None
-        return (pose is not None and type(radius) in (float, int) and 0 < radius
-                and clearance.get('pose_mm') == pose
-                and radius/1000. + float(rospy.get_param('/move_base/global_costmap/footprint_padding', .02))
-                <= self._get_navigator().radius)
-
     def _left_payload_clearance(self, label):
         by_label = self._param('left_loaded_clearance_by_label') or {}
         clearance = by_label.get(label) if isinstance(by_label, dict) else None
-        return self._param('cake_left_carry_clearance') if clearance is None and label == 'cake' else clearance
+        # The same verified 65-degree pose is used for every payload.  A
+        # label-specific measurement may override it when one exists.
+        return self._param('cake_left_carry_clearance') if clearance is None else clearance
 
     def _pick(self, target, label):
         self._require_stopped_base()
         runtime = self.serial_runtime
-        travel_at_left = label != 'cake' and self._fits_travel_footprint(
-            self._left_payload_clearance(label), runtime.config.get('cake_left_view_pose_mm'))
-        result=runtime.pick(target,label,self.active_context,scene=self.selected_scene,travel_at_left=travel_at_left)
+        result=runtime.pick(target,label,self.active_context,scene=self.selected_scene)
         self.holding=self.serial_runtime.held is not None
         return result
 
@@ -825,18 +815,18 @@ class SerialRosRobot(RosRobot):
         runtime = self.serial_runtime
         payload_outer_radius_mm = None
         payload_lowest_overhang_mm = None
-        if runtime.held is not None and runtime.held_label == 'cake':
+        if runtime.held is not None:
             pose = runtime.config['cake_left_view_pose_mm']
             at_left = math.dist(runtime.arm_pose, pose) <= runtime.session.correction_tolerance_mm
             if not at_left:
-                error = 'cake left carry pose not confirmed'
+                error = runtime.held_label + ' left carry pose not confirmed'
                 self.last_navigation_result = {'name': name, 'error': error, 'motion_goal_sent': False}
                 runtime.event('left_carry_blocked', object_id=runtime.held, station=name, reason=error)
                 sink = getattr(self, 'navigation_evidence_sink', None)
                 if sink is not None:
                     sink(self.last_navigation_result)
                 return self._execute(context, 'navigate', lambda: ActionResult(context, Outcome.UNREACHABLE, error))
-            clearance = self._left_payload_clearance('cake')
+            clearance = self._left_payload_clearance(runtime.held_label)
             # Zero marks an unmeasured payload so planning never selects the empty footprint.
             payload_outer_radius_mm = 0.
             if isinstance(clearance, dict) and clearance.get('pose_mm') == pose:
@@ -849,12 +839,15 @@ class SerialRosRobot(RosRobot):
             self.last_confirmed_station = (name, result.context.run_id, result.context.object_id)
         return result
 
-    def _drop(self, zone, label, context):
+    def drop_center(self, zone, label, context):
+        return self._execute(context, 'place', lambda: self._drop(zone, label, context, center=True))
+
+    def _drop(self, zone, label, context, *, center=False):
         self._require_stopped_base()
         arrived = getattr(self, 'last_confirmed_station', None)
         if arrived != ('Collection_' + zone, context.run_id, context.object_id):
             return ActionResult(context, Outcome.UNKNOWN, 'current payload has no confirmed destination arrival')
-        result=self.serial_runtime.drop(zone,label,context)
+        result=self.serial_runtime.drop(zone,label,context,center=center)
         self.holding=self.serial_runtime.held is not None
         return result
 
@@ -866,18 +859,15 @@ class SerialRosRobot(RosRobot):
             runtime.move('empty_travel', runtime.geometry.values['empty_travel_pose_mm'], deadline)
 
     def wait_for_navigation_replan(self, deadline):
-        """Refresh geometry after a stopped navigation failure."""
+        """Replan from the next fresh pose after a completed stop/release."""
         report = self.last_navigation_result or {}
-        if report.get('replan_grid_at') is not None:
-            report = dict(report, stop_started_at=report['replan_grid_at'])
-        elif not (report.get('stationary') and report.get('output_released')):
+        if not (report.get('stationary') and report.get('output_released')):
             return False
         return self._get_navigator().wait_for_transport_replan(report, deadline)
 
     def can_read_board_at_stopped_pose(self):
         report = self.last_navigation_result or {}
-        return (report.get('error') == 'terminal footprint did not clear while stopped'
-                and report.get('stationary') and report.get('output_released')
+        return (report.get('stationary') and report.get('output_released')
                 and report.get('final_error_m', math.inf) <= .04
                 and report.get('final_yaw_error_rad', math.inf) <= .12)
 
@@ -894,16 +884,24 @@ class SerialRosRobot(RosRobot):
     def empty_confirmed(self):
         return self.serial_runtime.confirm_empty(self.latest_scene, self.deadline)
 
-    def _before_navigation(self, name, *, keep_view=False):
+    def _before_navigation(self, name):
         runtime = self.serial_runtime
-        if not keep_view and self._pickup_prepared and runtime.held is None:
+        if self._pickup_prepared and runtime.held is None:
             left = runtime.geometry.values.get('cake_pickup_view_left_mm')
-            left_clear = self._fits_travel_footprint(self._param('left_empty_travel_clearance'), left)
-            travel = left if left_clear else runtime.geometry.values['empty_travel_pose_mm']
+            # A cake-view correction continues the same stopped observation.
+            # Keep the camera-clear left pose instead of recentering and then
+            # swinging left again for the next RGB-D frame.
+            if name.endswith('__cake_view') and left is not None:
+                if math.dist(runtime.arm_pose, left) > runtime.session.correction_tolerance_mm:
+                    self._require_stopped_base()
+                    runtime.park_left(min(self.active_context.deadline, self.deadline))
+                runtime.event('navigate', station=name, arm_pose='cake_camera_left')
+                return
+            travel = left if left is not None else runtime.geometry.values['empty_travel_pose_mm']
             if math.dist(runtime.arm_pose, travel) > runtime.session.correction_tolerance_mm:
                 self._require_stopped_base()
                 deadline = min(self.active_context.deadline,self.deadline)
-                if left_clear:
+                if left is not None:
                     runtime.park_left(deadline)
                 else:
                     runtime.move('empty_travel',travel,deadline)
@@ -1261,8 +1259,13 @@ class Node:
             config = self.config
             cfg = MissionConfig(zones=config.get('board_slots', ['B', 'C', 'D']),
                                 sorting_points=config.get('sorting_points', ['Sorting_W']),
+                                cake_sorting_points=config.get(
+                                    'cake_sorting_points', config.get('sorting_points', ['Sorting_W'])),
+                                board_fallback_zone=config.get('board_fallback_zone', 'D'),
+                                max_board_read_cycles=int(config.get('max_board_read_cycles', 2)),
                                 mission_scope=self.scope,
-                                cake_view_alignment=bool(config.get('cake_grid_pitch_mm')),
+                                max_base_alignments=int(config.get('max_base_alignments', 0))
+                                if config.get('cake_grid_pitch_mm') else 0,
                                 board_votes=int(config.get('board_votes', 3)),
                                 board_threshold=float(config.get('board_min_confidence', .6)),
                                 board_axis=config.get('board_axis', 'x'), board_reverse=config.get('board_reverse', False),
@@ -1276,7 +1279,8 @@ class Node:
                                 max_pick_retries=int(config.get('max_pick_retries',1)),
                                 finish_margin_seconds=0., # RunGate already reserves stop_margin.
                                 initial_cycle_budget_seconds=float(config.get('initial_cycle_budget_seconds',120.)),
-                                allow_cake_degradation=bool(config.get('allow_cake_degradation',True)))
+                                 allow_cake_degradation=bool(config.get('allow_cake_degradation',False)),
+                                 max_cake_search_cycles=int(config.get('max_cake_search_cycles',2)))
             report = asdict(Mission(robot, cfg, run_id=self.gate.run_id, started_at=self.gate.started_at,
                                     deadline=self.gate.deadline,
                                     event_sink=lambda text: self.record('mission', {'message': text})).run())

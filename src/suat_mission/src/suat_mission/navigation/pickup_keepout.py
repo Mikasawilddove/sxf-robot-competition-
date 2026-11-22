@@ -10,9 +10,29 @@ PLANNING_MAP_TOPIC = '/suat/navigation/planning_map'
 KEEP_OUT_FILE = 'data/navigation/central_pickup_keepout.json'
 
 
+def pickup_station_goal(keepout, recorded, radius, clear):
+    x,y,yaw=recorded
+    for step in range(31):
+        backoff=step*.005
+        pose=[x-backoff*math.cos(yaw),y-backoff*math.sin(yaw),yaw]
+        if keepout.raster_distance(pose)>radius and clear(pose):
+            return pose,backoff
+    raise ValueError('no clear stop within 15 cm behind the recorded pickup station')
+PICKUP_STAGE_DISTANCES_M = (.10, .12, .15, .18, .20, .25, .30)
+
+
 def is_pickup_station(keepout, name):
     return (keepout is not None and keepout.precise_pickup
             and name in ('Sorting_W','Sorting_S','Sorting_E','Sorting_N'))
+
+
+def pickup_stage_candidates(goal):
+    """Return safe-side staging poses behind an original recorded pickup pose."""
+    x, y, yaw = goal
+    return [
+        [x-distance*math.cos(yaw), y-distance*math.sin(yaw), yaw]
+        for distance in PICKUP_STAGE_DISTANCES_M
+    ]
 
 
 class PickupKeepout:
@@ -24,8 +44,12 @@ class PickupKeepout:
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in (*xy, angle, size, padding))
                 or size <= 0 or padding < 0):
             raise ValueError('invalid central pickup keepout geometry')
+        inset = record.get('west_edge_inset_m', 0.)
+        if type(inset) not in (int, float) or not 0. <= inset < size:
+            raise ValueError('invalid west edge inset for the central pickup keepout')
         self.center = tuple(xy)
         self.c, self.s = math.cos(angle), math.sin(angle)
+        self.west_edge_inset = inset  # West is the negative local Y edge.
         self.half = size / 2 + padding
         self.precise_pickup = record.get('rasterize_brick_array_only') is True
         self.raster_half = size / 2 if self.precise_pickup else self.half
@@ -51,12 +75,24 @@ class PickupKeepout:
         x, y = point[0]-self.center[0], point[1]-self.center[1]
         return self.c*x+self.s*y, self.c*y-self.s*x
 
-    def distance(self, point):
+    def on_corrected_west_side(self, point):
         x, y = self.relative(point)
-        return math.hypot(max(abs(x)-self.half, 0.), max(abs(y)-self.half, 0.))
+        return (self.precise_pickup and self.west_edge_inset > 0.
+                and abs(x) <= self.raster_half and y < -self.raster_half + self.west_edge_inset)
 
-    def segment_clear(self, start, end, radius):
-        if min(self.distance(start), self.distance(end)) <= radius:
+    def _distance(self, point, half):
+        x, y = self.relative(point)
+        west = -half + self.west_edge_inset
+        return math.hypot(max(abs(x)-half, 0.), max(west-y, y-half, 0.))
+
+    def distance(self, point):
+        return self._distance(point, self.half)
+
+    def raster_distance(self, point):
+        return self._distance(point, self.raster_half)
+
+    def _segment_clear(self, start, end, radius, half):
+        if min(self._distance(start, half), self._distance(end, half)) <= radius:
             return False
         ax, ay = self.relative(start)
         bx, by = self.relative(end)
@@ -64,21 +100,66 @@ class PickupKeepout:
         squared = dx*dx+dy*dy
         if squared == 0:
             return True
-        h = self.half
+        h = half
+        west = -h + self.west_edge_inset
         # A segment with outside endpoints either crosses an edge, or its
         # minimum distance to the rectangle occurs at an endpoint or a corner.
-        for fixed, other, dv, du in ((ax, ay, dx, dy), (ay, ax, dy, dx)):
+        for fixed, other, dv, du, low, other_low in (
+            (ax, ay, dx, dy, -h, west), (ay, ax, dy, dx, west, -h)
+        ):
             if dv:
-                for edge in (-h, h):
+                for edge in (low, h):
                     t = (edge-fixed)/dv
-                    if 0 <= t <= 1 and abs(other+t*du) <= h:
+                    if 0 <= t <= 1 and other_low <= other+t*du <= h:
                         return False
         for x in (-h, h):
-            for y in (-h, h):
+            for y in (west, h):
                 t = max(0., min(1., ((x-ax)*dx+(y-ay)*dy)/squared))
                 if math.hypot(x-ax-t*dx, y-ay-t*dy) <= radius:
                     return False
         return True
+
+    def segment_clear(self, start, end, radius):
+        return self._segment_clear(start, end, radius, self.half)
+
+    def raster_segment_clear(self, start, end, radius):
+        return self._segment_clear(start, end, radius, self.raster_half)
+
+    def pickup_approach_clear(self, start, end, radius):
+        """Allow a short observation approach into padding, not the block array."""
+        return self.raster_segment_clear(start, end, radius)
+
+    def departure_path_clear(self, points, radius, allow_initial=False):
+        """Allow one continuous exit from padding, never through the array.
+
+        A recorded pickup station can be physically clear of the block
+        array while its body overlaps only the extra planning padding.  In that
+        case the path must immediately increase padded clearance; after it has
+        escaped, every remaining segment uses the normal padded keepout.
+        """
+        if len(points) < 2:
+            return False
+        initially_padded = self.distance(points[0]) <= radius
+        if not allow_initial or not initially_padded:
+            return all(self.segment_clear(a, b, radius)
+                       for a, b in zip(points, points[1:]))
+        if self.raster_distance(points[0]) <= radius:
+            return False
+        escaped = False
+        previous_distance = self.distance(points[0])
+        for start, end in zip(points, points[1:]):
+            if escaped:
+                if not self.segment_clear(start, end, radius):
+                    return False
+                continue
+            if not self.raster_segment_clear(start, end, radius):
+                return False
+            distance = self.distance(end)
+            if distance + 1e-6 < previous_distance:
+                return False
+            previous_distance = distance
+            escaped = distance > radius
+        return escaped
 
     def mask(self, grid):
         ox, oy = grid['origin']
@@ -90,6 +171,7 @@ class PickupKeepout:
         for j in range(max(0,y0),min(grid['height']-1,y1)+1):
             for i in range(max(0,x0),min(width-1,x1)+1):
                 x,y = self.relative((ox+(i+.5)*r,oy+(j+.5)*r))
-                if max(abs(x),abs(y)) <= self.raster_half:
+                if (abs(x) <= self.raster_half
+                        and -self.raster_half + self.west_edge_inset <= y <= self.raster_half):
                     values[j*width+i] = 100
         return dict(grid,data=values)

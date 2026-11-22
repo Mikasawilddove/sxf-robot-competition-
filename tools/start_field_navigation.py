@@ -21,8 +21,8 @@ from suat_mission.navigation.pickup_keepout import KEEP_OUT_FILE, PickupKeepout
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--speed',choices=('slow','normal','fast'),default='slow')
-    parser.add_argument('--planner',choices=(*PLANNER_MODES,'path'),default='rollout')
+    parser.add_argument('--speed',choices=('slow','normal','fast'),default='fast')
+    parser.add_argument('--planner',choices=(*PLANNER_MODES,'path'),default='path')
     parser.add_argument('--comparison',action='store_true',
                         help='use the shared move_base settings for the board-station comparison')
     parser.add_argument('--owner',choices=('field','mission'),default='field',help='one navigation owner for this stack')
