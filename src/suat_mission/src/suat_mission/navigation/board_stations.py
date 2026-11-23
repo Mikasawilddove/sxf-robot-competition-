@@ -36,8 +36,12 @@ def board_station_candidates(route_pose, binding, records, *, forward_4cm=False)
 
     x, y, yaw = latest
     if forward_4cm:
-        forward = (x + .04 * math.cos(yaw), y + .04 * math.sin(yaw), yaw)
-        add('latest_forward_4cm', forward, '4 cm forward from the latest recording; live read required')
+        fitted = record.get('fitted_navigation_pose')
+        if fitted is None:
+            forward = (x + .04 * math.cos(yaw), y + .04 * math.sin(yaw), yaw)
+            add('latest_forward_4cm', forward, '4 cm forward from the latest recording; live read required')
+        else:
+            add('fitted_recorded_view', _pose(fitted), 'stopped pose matched to a successful camera frame')
     add('latest_recording', latest, 'board visible in field notes; live read required')
     previous = metadata.get('previous_station_pose')
     if previous is not None:

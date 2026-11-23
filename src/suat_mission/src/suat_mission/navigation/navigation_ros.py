@@ -37,6 +37,7 @@ from suat_mission.navigation.pickup_keepout import (
     pickup_stage_candidates,
 )
 from suat_mission.navigation.path_tracker import goal_approach_candidates
+from suat_mission.navigation.pickup_depth import checked_advance
 from suat_mission.navigation.stations import PICKUP_TRACKING_TOLERANCE_M
 
 
@@ -53,6 +54,8 @@ class NavigationPlanError(ValueError):
         'live planner returned a partial path', 'live path crosses central pickup keepout',
         'live path body overlaps occupied or unknown saved map cells',
         'start or goal body overlaps central pickup keepout',
+        'goal body overlaps central pickup keepout',
+        'no clear staging pose behind the original recorded pickup point',
         'no clear automatic departure connection to the recorded goal',
         'no whole-body path on saved map',
     ))
@@ -148,9 +151,14 @@ class Navigator:
         msg.pose.orientation.z=math.sin(pose[2]/2);msg.pose.orientation.w=math.cos(pose[2]/2)
         return msg
 
+    def radius_with_payload(self, outer_radius_mm):
+        if outer_radius_mm is None:
+            return self.radius
+        return max(self.radius, outer_radius_mm / 1000. + self.footprint_padding)
+
     def plan(self,start,goal,grid,*,pickup_approach=False,pickup_station=False,pickup_view_grid=None,
              payload_outer_radius_mm=None, payload_lowest_overhang_mm=None,
-             align_goal_yaw=False):
+             align_goal_yaw=False, pickup_depth=None):
         radius = self.radius
         evidence={'start_pose':list(start),'goal_pose':list(goal),'frame_id':'map',
                   'body_radius_m':radius,'max_leg_length_m':8.,'planning_attempts':[],
@@ -164,7 +172,7 @@ class Navigator:
                 reject('left carry outer radius unavailable')
             if self.planner_mode != 'path':
                 reject('loaded footprint requires the field path controller')
-            radius = max(radius, payload_outer_radius_mm / 1000. + self.footprint_padding)
+            radius = self.radius_with_payload(payload_outer_radius_mm)
             evidence['body_radius_m'] = radius
         keepout_radius = (self.keepout.radius_for_payload(self.radius, radius, payload_lowest_overhang_mm)
                           if self.keepout is not None and payload_outer_radius_mm is not None else radius)
@@ -172,6 +180,26 @@ class Navigator:
         if (len(start)!=3 or len(goal)!=3 or
                 not all(math.isfinite(v) for v in list(start)+list(goal))):
             reject('invalid navigation pose')
+        if pickup_depth is not None:
+            if self.planner_mode != 'path' or self.keepout is None or pickup_view_grid is None:
+                reject('pickup depth advance requires the field path controller and saved obstacle map')
+            try:
+                length = checked_advance(
+                    pickup_depth, start, goal, rospy.Time.now().to_sec(), pickup_view_grid,
+                    self.keepout, radius, self.radius-self.footprint_padding)
+            except ValueError as exc:
+                reject(str(exc))
+            distance = math.dist(start[:2], goal[:2])
+            result = dict(evidence, path_xy=[list(start[:2]), list(goal[:2])],
+                          path_length_m=distance, timeout_s=leg_timeout(distance,self.speed),
+                          saved_map_body_clear=True, contact_handoff=None,
+                          pickup_depth_view=pickup_depth,
+                          pickup_depth_advance={'frame_stamp': pickup_depth['stamp'], 'verified_m': length})
+            if payload_outer_radius_mm is not None:
+                result['payload_outer_radius_mm'] = payload_outer_radius_mm
+                if payload_lowest_overhang_mm is not None:
+                    result['payload_lowest_overhang_mm'] = payload_lowest_overhang_mm
+            return result
         start_keepout_overlap = (self.keepout is not None
                                  and self.keepout.distance(start) <= keepout_radius)
         path_keepout = self.planner_mode == 'path' and self.keepout is not None
@@ -722,6 +750,8 @@ class Navigator:
         return report
 
     def follow_path(self,item,plan,context,xy,yaw_tolerance):
+        plan = dict(plan)
+        pickup_depth = plan.pop('pickup_depth_view', None)
         io=RosNavigationTransport(self)
         started=io.now()
         stop_budget=self.executor_stop_budget()
@@ -751,6 +781,8 @@ class Navigator:
                 xy_tolerance=xy,yaw_tolerance=yaw_tolerance, west_arrival=west_arrival)
             if plan.get('keepout_departure_end'):
                 request['keepout_departure_end'] = plan['keepout_departure_end']
+            if pickup_depth is not None:
+                request['pickup_depth'] = pickup_depth
             if loaded:
                 request['loaded_radius_m'] = plan['body_radius_m']
                 if 'payload_lowest_overhang_mm' in plan:

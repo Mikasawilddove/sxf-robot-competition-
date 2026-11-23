@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "frame_id": "map",
+  "map_identity": {
+    "image_sha256": "e54bf99289ce063d8bd4c6550ebff9ff37dcd5c5a8707e5a4fa61bcce083e20f",
+    "grid_sha256": "db079bb4c4e50a83760b6f08e8de085138e3f4e5f3c624308c6013cc61a5515b",
+    "resolution": 0.05,
+    "width": 384,
+    "height": 384,
+    "origin": [
+      -10.0,
+      -10.0
+    ],
+    "origin_yaw": 0.0,
+    "negate": 0,
+    "free_thresh": 0.196,
+    "occupied_thresh": 0.65,
+    "mode": "trinary",
+    "frame_id": "map",
+    "layout_version": "corner_20261115_height_adjusted_A_03",
+    "alignment_version": "UNALIGNED"
+  },
+  "source_record": "four-side survey central_array_capture_20261103_195247",
+  "status": "OFFLINE_RGBD_AND_RECORDED_STOP_FIT",
+  "waypoints": {
+    "Sorting_W": [
+      0.7375989335920908,
+      1.3960158350248801,
+      2.129175706177927
+    ],
+    "Sorting_N": [
+      0.13895671655961722,
+      1.5392103200152674,
+      0.6281925494628032
+    ],
+    "Sorting_E": [
+      0.2379217319771507,
+      2.1871687438162346,
+      -0.9076971922922068
+    ],
+    "Sorting_S": [
+      0.921065863220016,
+      2.0707912797904062,
+      -2.5832132742067633
+    ]
+  },
+  "original_waypoints": {
+    "Sorting_W": [
+      0.7362941241132065,
+      1.4582895846960087,
+      2.1744403049037073
+    ],
+    "Sorting_S": [
+      0.7995329570959253,
+      2.0006446367303683,
+      -2.5806204159696207
+    ],
+    "Sorting_E": [
+      0.27395666795008006,
+      2.1047318757644846,
+      -0.964980044702302
+    ],
+    "Sorting_N": [
+      0.1813339083140562,
+      1.563669685290794,
+      0.6133971515472857
+    ]
+  }
+}

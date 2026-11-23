@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "map_identity": {
+    "resolution": 0.05,
+    "width": 384,
+    "height": 384,
+    "origin": [
+      -10.0,
+      -10.0
+    ],
+    "origin_yaw": 0.0,
+    "negate": 0,
+    "free_thresh": 0.196,
+    "occupied_thresh": 0.65,
+    "mode": "trinary",
+    "frame_id": "map",
+    "layout_version": "corner_20261115_height_adjusted_A_03",
+    "alignment_version": "UNALIGNED"
+  },
+  "center_map_m": [
+    0.5272868530002437,
+    1.809721036229158
+  ],
+  "yaw_map_rad": 0.5234727943431434,
+  "side_m": 0.3931081304293088,
+  "boundary_padding_m": 0.04,
+  "west_edge_inset_m": 0.008115700797545866,
+  "max_height_after_cake_mm": 100.0,
+  "source": "Four stationary views, same nine block tops matched with a 100 mm width, wall-refined base poses.",
+  "west_edge_source": "Rectangle length encoded as side_m less west_edge_inset_m.",
+  "status": "OFFLINE_FOUR_SIDE_RGBD_CANDIDATE",
+  "rasterize_brick_array_only": true
+}

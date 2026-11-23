@@ -194,8 +194,16 @@ class PickupGeometry:
         return point,evidence
 
     def base_adjustment(self, detection, *, projection=None):
-        if self.work is None or detection.label in ORDINARY_BLOCKS:
-            return 0., 0.  # The controller checks the stopped three-dimensional pickup plan.
+        if detection.label in ORDINARY_BLOCKS:
+            if self.bounds is None:
+                return 0., 0.
+            contact = self.contact_target(detection, projection=projection)
+            if contact[0] <= self.bounds[1]:
+                return 0., 0.
+            self.check_pose([self.bounds[1], *contact[1:]], pickup_label=detection.label)
+            return contact[0] - self.bounds[1], 0.
+        if self.work is None:
+            return 0., 0.
         (x,y,_),_=self.grasp_projection(detection) if projection is None else projection
         xmin,xmax,ymin,ymax = self.work
         if detection.label=='cake' and self.values.get('reachable_top_selection') is True:

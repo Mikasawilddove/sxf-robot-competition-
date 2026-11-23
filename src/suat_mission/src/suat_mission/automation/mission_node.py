@@ -487,7 +487,7 @@ class RosRobot:
         pass
 
     def _navigate(self, name, remaining, *, forward_m=None, yaw_adjustment=0., payload_outer_radius_mm=None,
-                  payload_lowest_overhang_mm=None, collection_nudge_m=None):
+                  payload_lowest_overhang_mm=None, collection_nudge_m=None, pickup_depth=None):
         from suat_mission.navigation.pickup_keepout import is_pickup_station, pickup_station_goal
         from suat_mission.navigation.navigation_budget import NavigationBudget
         from suat_mission.navigation.navigation_gate import goal_is_free, goal_check_radius
@@ -496,6 +496,7 @@ class RosRobot:
         budget = NavigationBudget(self.nav_timeout)
         self._ensure_running()
         navigator = self._get_navigator()
+        body_radius = navigator.radius_with_payload(payload_outer_radius_mm)
         candidate = (forward_m is not None or name == 'Classification_area'
                      or name in getattr(self, 'board_candidates', {})
                      or name in self.scope.sorting_points)
@@ -512,44 +513,74 @@ class RosRobot:
             x, y, yaw = actual_pose
             goal = None
             pickup_view_grid = navigator.grid(include_keepout=False)
-            body_reserve = goal_check_radius(navigator.radius, precise_pickup=True)
+            body_reserve = goal_check_radius(body_radius, precise_pickup=True)
             west = navigator.keepout is not None and navigator.keepout.on_corrected_west_side(actual_pose)
             if west:
-                body_reserve = navigator.radius
+                body_reserve = navigator.keepout.radius_for_payload(
+                    navigator.radius, body_radius, payload_lowest_overhang_mm)
             steps = range(math.floor(min(forward_m, .045) / .005), 1, -1) if forward_m else (0,)
+            depth_rejection = None
             for step in steps:
                 distance = .005 * step
                 direction = yaw + yaw_adjustment
                 point = [x + distance*math.cos(yaw), y + distance*math.sin(yaw), direction]
+                if pickup_depth is not None:
+                    try:
+                        plan = navigator.plan(actual_pose, point, grid,
+                            pickup_view_grid=pickup_view_grid, pickup_depth=pickup_depth,
+                            payload_outer_radius_mm=payload_outer_radius_mm,
+                            payload_lowest_overhang_mm=payload_lowest_overhang_mm)
+                    except NavigationPlanError as exc:
+                        depth_rejection = str(exc)
+                        continue
+                    goal = point
+                    break
                 if (navigator.keepout is not None
                         and navigator.keepout.pickup_approach_clear(actual_pose, point, body_reserve)
                         and (west or goal_is_free(grid, *point[:2], radius=navigator.radius))
-                        and goal_is_free(pickup_view_grid, *point[:2], radius=goal_check_radius(navigator.radius))):
+                        and goal_is_free(pickup_view_grid, *point[:2], radius=goal_check_radius(body_radius))):
                     goal = point
                     break
             if goal is None:
+                if depth_rejection:
+                    return ActionResult(self.active_context, Outcome.UNREACHABLE, depth_rejection)
                 return ActionResult(self.active_context, Outcome.UNREACHABLE,
                                     'no forward pickup adjustment with map and keepout clearance')
         item = {'name': name, 'pose': goal}
         sink = getattr(self, 'navigation_evidence_sink', None)
         try:
             pickup_station=is_pickup_station(navigator.keepout,name)
+            def plan_to(pose):
+                return navigator.plan(actual_pose, pose, grid,
+                                      pickup_station=pickup_station,
+                                      pickup_view_grid=pickup_view_grid,
+                                      payload_outer_radius_mm=payload_outer_radius_mm,
+                                      payload_lowest_overhang_mm=payload_lowest_overhang_mm,
+                                      align_goal_yaw=forward_m is None and collection_nudge_m is None)
             if pickup_station and forward_m is None:
                 recorded=list(goal)
-                backoff=0.
-                if name != 'Sorting_W':
-                    reserve=goal_check_radius(navigator.radius,precise_pickup=True)
+                reserve=goal_check_radius(body_radius,precise_pickup=True)
+                minimum=0.
+                while True:
+                    if name == 'Sorting_W' and minimum == 0.:
+                        item['pose'],backoff=recorded,0.
+                    else:
+                        try:
+                            item['pose'],backoff=pickup_station_goal(navigator.keepout,recorded,reserve,
+                                lambda pose: goal_is_free(grid,*pose[:2],radius=reserve),
+                                minimum_backoff_m=minimum)
+                        except ValueError as exc:
+                            raise NavigationPlanError(str(exc),{'recorded_goal_pose':recorded}) from exc
                     try:
-                        item['pose'],backoff=pickup_station_goal(navigator.keepout,recorded,reserve,
-                            lambda pose: goal_is_free(grid,*pose[:2],radius=reserve))
-                    except ValueError as exc:
-                        raise NavigationPlanError(str(exc),{'recorded_goal_pose':recorded}) from exc
-            plan = navigator.plan(actual_pose, item['pose'], grid,
-                                  pickup_station=pickup_station,
-                                  pickup_view_grid=pickup_view_grid,
-                                  payload_outer_radius_mm=payload_outer_radius_mm,
-                                  payload_lowest_overhang_mm=payload_lowest_overhang_mm,
-                                  align_goal_yaw=forward_m is None and collection_nudge_m is None)
+                        plan=plan_to(item['pose'])
+                        break
+                    except NavigationPlanError as exc:
+                        minimum=min(.15, backoff+.05)
+                        if (backoff >= .15 or str(exc) not in NavigationPlanError.STATION_ERRORS
+                                or time.monotonic() + navigator.executor_stop_budget() >= self.active_context.deadline):
+                            raise
+            elif pickup_depth is None:
+                plan=plan_to(item['pose'])
             if collection_nudge_m is not None and plan['path_length_m'] > collection_nudge_m + .025:
                 raise NavigationPlanError('collection correction requires a short local path', plan)
             if pickup_station and forward_m is None:
@@ -764,10 +795,30 @@ class SerialRosRobot(RosRobot):
     def align_pickup_view(self, station, *, context, adjustment=None):
         def align():
             self._require_stopped_base()
+            if not self.ready_for_pickup():
+                return ActionResult(context, Outcome.UNREACHABLE, 'pickup view alignment requires an empty arm')
             runtime = self.serial_runtime
             correction = self._pickup_view_reference() if adjustment is None else dict(adjustment)
             if correction is None:
                 return ActionResult(context, Outcome.UNREACHABLE, 'no consistent front row in fresh stopped views')
+            pickup_depth = None
+            if correction.get('label') in ('banana', 'clock', 'teddybear'):
+                scene = self.selected_scene
+                target = None
+                if (scene is not None and 0. <= time.monotonic() - scene.observed_at
+                        <= float(self._param('observation_max_age', 2.))):
+                    target = runtime.observed_target(scene, correction['object_id'], correction['label'])
+                if target is None or target.graspable is not True or target.occluded_by:
+                    return ActionResult(context, Outcome.UNREACHABLE, 'far block missing from the latest stopped view')
+                from suat_mission.manipulation.pickup_geometry import GeometryUnavailable
+                try:
+                    dx,dy=runtime.geometry.base_adjustment(target)
+                except GeometryUnavailable as exc:
+                    return ActionResult(context, Outcome.UNREACHABLE, str(exc))
+                correction.update(dx_mm=dx,dy_mm=dy,distance_mm=math.hypot(dx,dy),rechecked_scene=scene.version)
+                depth_view = scene.manipulation.get('pickup_depth')
+                if isinstance(depth_view, dict) and depth_view.get('stamp') == scene.source_stamp:
+                    pickup_depth = depth_view
             dx, dy = (float(correction.get('dx_mm', 0.)), float(correction.get('dy_mm', 0.)))
             arm_yaw = float(runtime.geometry.values.get('arm_yaw_in_base_rad') or 0.)
             c, s = math.cos(arm_yaw), math.sin(arm_yaw)
@@ -780,6 +831,8 @@ class SerialRosRobot(RosRobot):
                 requested = 0.  # Correct heading while stopped, then reobserve before advancing.
             elif requested <= 0.:
                 return ActionResult(context, Outcome.UNREACHABLE, 'no useful forward correction at this station')
+            elif correction.get('label') in ('banana', 'clock', 'teddybear') and not pickup_depth:
+                return ActionResult(context, Outcome.UNREACHABLE, 'no same-frame depth clearance for the far block')
             distance_mm = min(max(10. if requested else 0., requested),
                               float(self._param('max_base_adjustment_mm', 100.)))
             runtime.event('pickup_view_correction', station=station, commanded_forward_mm=distance_mm,
@@ -793,6 +846,7 @@ class SerialRosRobot(RosRobot):
                 return ActionResult(context, Outcome.UNREACHABLE, 'left carry footprint missing for pickup correction')
             return self._navigate(station+'__cake_view', context.deadline-time.monotonic(),
                                   forward_m=distance_mm/1000., yaw_adjustment=turn,
+                                  pickup_depth=pickup_depth if not turn else None,
                                   payload_outer_radius_mm=clearance.get('outer_radius_mm') if clearance else None,
                                   payload_lowest_overhang_mm=clearance.get('lowest_overhang_mm') if clearance else None)
         return self._execute(context, 'navigate', align)

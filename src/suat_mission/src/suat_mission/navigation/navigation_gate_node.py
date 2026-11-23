@@ -19,11 +19,11 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 from std_srvs.srv import Trigger, TriggerResponse
-
 from suat_mission.navigation.navigation_gate import (
     NavigationGate, goal_is_free, motion_bounds_fault, navigation_clients_fault,
 )
-from suat_mission.navigation.path_tracker import PathTracker
+from suat_mission.navigation.path_tracker import PathTracker, angle_error
+from suat_mission.navigation.pickup_depth import checked_advance, local_xy, POSE_RESERVE_M
 from suat_mission.navigation.navigation_map import load_binding, verify_map
 from suat_mission.navigation.classification_contour import ClassificationContour
 from suat_mission.navigation.field_routes import StaticPlanner
@@ -476,8 +476,8 @@ class Node:
                         or sum(math.dist(a,b) for a,b in zip(points,points[1:]))>8.):
                     raise ValueError('invalid or stale verified navigation path')
                 now=time.monotonic()
-                radius=float(rospy.get_param('/move_base/global_costmap/robot_radius',.20))+float(
-                    rospy.get_param('/move_base/global_costmap/footprint_padding',.02))
+                footprint_padding = float(rospy.get_param('/move_base/global_costmap/footprint_padding',.02))
+                radius = float(rospy.get_param('/move_base/global_costmap/robot_radius',.20)) + footprint_padding
                 if not math.isfinite(radius) or radius<=0:
                     raise ValueError('invalid competition footprint')
                 base_radius = radius
@@ -501,7 +501,17 @@ class Node:
                 walls={}
                 footprints = self.saved_map_footprints(radius, keepout_radius)
                 keepout_exit = spec.get('keepout_departure_end')
-                if keepout_exit is not None:
+                depth_advance = None
+                if 'pickup_depth' in spec:
+                    if (self.keepout is None or keepout_exit or west_arrival or spec['contact_end']
+                            or len(points) != 2 or math.dist(points[0], origin[:2]) > .005):
+                        raise ValueError('pickup depth evidence requires one direct path from the stopped pose')
+                    depth_advance = checked_advance(
+                        spec['pickup_depth'], origin, goal, rospy.Time.now().to_sec(),
+                        self.raw_map_grid, self.keepout, radius,
+                        base_radius-footprint_padding)
+                    footprints = ((self.raw_map_grid, radius),)
+                elif keepout_exit is not None:
                     if (self.keepout is None or len(keepout_exit) != 2 or len(points) < 2
                             or math.dist(keepout_exit, points[1]) > 1e-5
                             or math.dist(origin[:2], keepout_exit) > .60
@@ -545,6 +555,7 @@ class Node:
                             'tracker':tracker,'radius':radius,'origin':origin,'odom_origin':odom,
                             'central_keepout_radius_m':keepout_radius,
                             'west_arrival':west_arrival,
+                            'pickup_depth_advance_m':depth_advance,
                             'keepout_departure':keepout_exit is not None,
                             'walls':walls,
                             'contact':contact_end is not None,'moving':False,'peak_mps':0.,
@@ -589,6 +600,13 @@ class Node:
                 if self.keepout.raster_distance(pose) <= keepout_radius:
                     raise ValueError('west station stopped inside the planned footprint')
                 clearance = self.keepout.west_forward_clearance(pose, keepout_radius)
+            advance = route.get('pickup_depth_advance_m')
+            if advance is not None:
+                travelled, lateral = local_xy(route['odom_origin'], self.odom[5:8])
+                if (abs(lateral) > POSE_RESERVE_M or travelled >= advance
+                        or abs(angle_error(self.odom[7], route['odom_origin'][2])) > .14):
+                    raise ValueError('pickup motion left its verified straight approach')
+                clearance = advance - max(0., travelled)
             v,w=tracker.command(pose,measured_w,dt,route['contact'] or leaving_keepout,measured_v=measured_v,
                                 forward_clearance=clearance)
             if leaving_keepout:

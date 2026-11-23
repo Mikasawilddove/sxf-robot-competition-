@@ -122,6 +122,6 @@ record_topics:
 - /odom
 - /suat/navigation/raw_cmd_vel
 - /suat/navigation/smoothed_cmd_vel
-board_station_records_file: data/waypoints/corner_20261115_A_03_candidates.json
-pickup_stations_file: data/waypoints/pickup_recorded_20261119.json
-navigation_keepout_file: data/navigation/central_pickup_keepout.json
+board_station_records_file: data/waypoints/board_station_fitted.json
+pickup_stations_file: data/waypoints/pickup_stations_fitted.json
+navigation_keepout_file: data/navigation/central_pickup_keepout_fitted.json

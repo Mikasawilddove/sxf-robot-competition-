@@ -1,0 +1,279 @@
+{
+  "schema": 2,
+  "frame_id": "map",
+  "map_identity": {
+    "image_sha256": "e54bf99289ce063d8bd4c6550ebff9ff37dcd5c5a8707e5a4fa61bcce083e20f",
+    "grid_sha256": "db079bb4c4e50a83760b6f08e8de085138e3f4e5f3c624308c6013cc61a5515b",
+    "resolution": 0.05,
+    "width": 384,
+    "height": 384,
+    "origin": [
+      -10.0,
+      -10.0
+    ],
+    "origin_yaw": 0.0,
+    "negate": 0,
+    "free_thresh": 0.196,
+    "occupied_thresh": 0.65,
+    "mode": "trinary",
+    "frame_id": "map",
+    "layout_version": "corner_20261115_height_adjusted_A_03",
+    "alignment_version": "UNALIGNED"
+  },
+  "waypoints": {
+    "Classification_area": [
+      0.9440341154045062,
+      1.058667312714691,
+      -0.9759763660704408
+    ],
+    "Sorting_W": [
+      0.7386654093338083,
+      1.3617301537821722,
+      2.211132073722947
+    ],
+    "Collection_A": [
+      0.25993917075688705,
+      0.37293228043910726,
+      -1.5401272078905337
+    ]
+  },
+  "candidate_metadata": {
+    "Classification_area": {
+      "schema": 1,
+      "name": "Classification_area",
+      "frame_id": "map",
+      "units": "m",
+      "angle_units": "rad",
+      "pose": [
+        0.9440341154045062,
+        1.058667312714691,
+        -0.9759763660704408
+      ],
+      "source_frame": "map",
+      "source_pose": [
+        0.9440341154045062,
+        1.058667312714691,
+        -0.975976366070441
+      ],
+      "map_identity": {
+        "image_sha256": "e54bf99289ce063d8bd4c6550ebff9ff37dcd5c5a8707e5a4fa61bcce083e20f",
+        "grid_sha256": "db079bb4c4e50a83760b6f08e8de085138e3f4e5f3c624308c6013cc61a5515b",
+        "resolution": 0.05,
+        "width": 384,
+        "height": 384,
+        "origin": [
+          -10.0,
+          -10.0
+        ],
+        "origin_yaw": 0.0,
+        "negate": 0,
+        "free_thresh": 0.196,
+        "occupied_thresh": 0.65,
+        "mode": "trinary",
+        "frame_id": "map",
+        "layout_version": "corner_20261115_height_adjusted_A_03",
+        "alignment_version": "UNALIGNED"
+      },
+      "layout_version": "corner_20261115_height_adjusted_A_03",
+      "alignment_version": "UNALIGNED",
+      "pose_source": "recorded_map_pose_candidate",
+      "metadata": {
+        "client_time": "2026-11-15 Asia/Shanghai",
+        "purpose": "Classification board observation from stopped base; image framing verified, automatic order not accepted",
+        "notes": "User drove here and confirmed stopped, teleop exited, full board in view. Three icons visible; middle floor AR partly occluded. Legacy matcher returned duplicate bear in banana slot in 5/5 development frames, so automated reading remains FAILED. B/C/D direction not confirmed.",
+        "source_images": [
+          "reports/runs/20261115_readboard_station_01/frames/frame_00.png",
+          "reports/runs/20261115_readboard_station_01/frames/frame_01.png",
+          "reports/runs/20261115_readboard_station_01/frames/frame_02.png",
+          "reports/runs/20261115_readboard_station_01/frames/frame_03.png",
+          "reports/runs/20261115_readboard_station_01/frames/frame_04.png"
+        ],
+        "recorded_robot_epoch": 1793710439.4717953,
+        "capture_report": "reports/runs/20261115_readboard_station_01/capture.json",
+        "visual_framing": "QUALIFIED",
+        "stationary_confirmation": "VERIFIED_FROM_12_FRESH_ODOMETRY_SAMPLES_AND_OPERATOR",
+        "manual_left_to_right": [
+          "clock",
+          "teddybear",
+          "banana"
+        ],
+        "board_geometry_candidate": {
+          "corners_original_pixels": [
+            [
+              166.0,
+              147.0
+            ],
+            [
+              594.0,
+              138.0
+            ],
+            [
+              568.0,
+              216.0
+            ],
+            [
+              186.0,
+              214.0
+            ]
+          ],
+          "normalized_size": [
+            600,
+            180
+          ],
+          "source": "manual single-view inspection, not a runtime detector"
+        },
+        "algorithm_replay": "FAILED_EXTRA_BEAR_DETECTION_5_OF_5_FRAMES",
+        "board_direction_confirmed": false,
+        "AR_assistance": "NOT_QUALIFIED_MIDDLE_MARKER_PARTLY_OCCLUDED",
+        "static_footprint_radius_0_25m": "FREE",
+        "automatic_navigation_arrival": "NOT_TESTED",
+        "automatic_board_reading": "NOT_ACCEPTED"
+      },
+      "confirmation_level": "candidate",
+      "status": "CANDIDATE_NOT_FIELD_VALIDATED",
+      "field_validated": false,
+      "hardware_ready": false,
+      "fitted_navigation_pose": [
+        0.9576270460227307,
+        1.0261491296648042,
+        -0.9482292396522113
+      ]
+    },
+    "Sorting_W": {
+      "schema": 1,
+      "name": "Sorting_W",
+      "frame_id": "map",
+      "units": "m",
+      "angle_units": "rad",
+      "pose": [
+        0.7386654093338083,
+        1.3617301537821722,
+        2.211132073722947
+      ],
+      "source_frame": "map",
+      "source_pose": [
+        0.7386654093338083,
+        1.3617301537821722,
+        2.211132073722947
+      ],
+      "map_identity": {
+        "image_sha256": "e54bf99289ce063d8bd4c6550ebff9ff37dcd5c5a8707e5a4fa61bcce083e20f",
+        "grid_sha256": "db079bb4c4e50a83760b6f08e8de085138e3f4e5f3c624308c6013cc61a5515b",
+        "resolution": 0.05,
+        "width": 384,
+        "height": 384,
+        "origin": [
+          -10.0,
+          -10.0
+        ],
+        "origin_yaw": 0.0,
+        "negate": 0,
+        "free_thresh": 0.196,
+        "occupied_thresh": 0.65,
+        "mode": "trinary",
+        "frame_id": "map",
+        "layout_version": "corner_20261115_height_adjusted_A_03",
+        "alignment_version": "UNALIGNED"
+      },
+      "layout_version": "corner_20261115_height_adjusted_A_03",
+      "alignment_version": "UNALIGNED",
+      "pose_source": "recorded_map_pose_candidate",
+      "metadata": {
+        "client_time": "2026-11-15 Asia/Shanghai",
+        "purpose": "Stopped base observation and future cake pickup alignment from classification-table side",
+        "notes": "Operator drove here, confirmed stopped and teleop released. Cake-pattern target and central grid fully visible in 5 frames. This is a coarse navigation/observation candidate; tool workspace, surface height, suction and carry are untested. No automated image recognition performed.",
+        "source_images": [
+          "reports/runs/20261115_pickup_station_01/frames/frame_00.png",
+          "reports/runs/20261115_pickup_station_01/frames/frame_01.png",
+          "reports/runs/20261115_pickup_station_01/frames/frame_02.png",
+          "reports/runs/20261115_pickup_station_01/frames/frame_03.png",
+          "reports/runs/20261115_pickup_station_01/frames/frame_04.png"
+        ],
+        "recorded_robot_epoch": 1793711447.1802745,
+        "capture_report": "reports/runs/20261115_pickup_station_01/capture.json",
+        "stationary_confirmation": "VERIFIED_FROM_FRESH_ODOMETRY_AND_OPERATOR",
+        "visual_framing": "QUALIFIED",
+        "label_basis": "A-D/classification-table side of central grid; uses legacy Sorting_W station name",
+        "geometry_note": "foreground red block/area visible; object heights and arm approach volume not measured",
+        "reliable_arm_workspace": "NOT_TESTED",
+        "suction_surface_and_height": "NOT_TESTED",
+        "static_footprint_radius_0_25m": "FREE",
+        "automatic_navigation_arrival": "NOT_TESTED",
+        "automatic_object_recognition": "NOT_RUN",
+        "physical_pick_and_carry": "NOT_TESTED"
+      },
+      "confirmation_level": "candidate",
+      "status": "CANDIDATE_NOT_FIELD_VALIDATED",
+      "field_validated": false,
+      "hardware_ready": false
+    },
+    "Collection_A": {
+      "schema": 1,
+      "name": "Collection_A",
+      "frame_id": "map",
+      "units": "m",
+      "angle_units": "rad",
+      "pose": [
+        0.25993917075688705,
+        0.37293228043910726,
+        -1.5401272078905337
+      ],
+      "source_frame": "map",
+      "source_pose": [
+        0.25993917075688705,
+        0.37293228043910726,
+        -1.5401272078905337
+      ],
+      "map_identity": {
+        "image_sha256": "e54bf99289ce063d8bd4c6550ebff9ff37dcd5c5a8707e5a4fa61bcce083e20f",
+        "grid_sha256": "db079bb4c4e50a83760b6f08e8de085138e3f4e5f3c624308c6013cc61a5515b",
+        "resolution": 0.05,
+        "width": 384,
+        "height": 384,
+        "origin": [
+          -10.0,
+          -10.0
+        ],
+        "origin_yaw": 0.0,
+        "negate": 0,
+        "free_thresh": 0.196,
+        "occupied_thresh": 0.65,
+        "mode": "trinary",
+        "frame_id": "map",
+        "layout_version": "corner_20261115_height_adjusted_A_03",
+        "alignment_version": "UNALIGNED"
+      },
+      "layout_version": "corner_20261115_height_adjusted_A_03",
+      "alignment_version": "UNALIGNED",
+      "pose_source": "recorded_map_pose_candidate",
+      "metadata": {
+        "client_time": "2026-11-15 Asia/Shanghai",
+        "purpose": "Stopped base parking candidate for future cake release into A collection area",
+        "notes": "Operator confirmed A drop station stopped, teleop exited and hand removed. Clear usable red collection area in 5 captured frames. This is distinct from Start_A. Reach, tool offset, object release and final resting region remain untested.",
+        "source_images": [
+          "reports/runs/20261115_collection_A_01/frames/frame_00.png",
+          "reports/runs/20261115_collection_A_01/frames/frame_01.png",
+          "reports/runs/20261115_collection_A_01/frames/frame_02.png",
+          "reports/runs/20261115_collection_A_01/frames/frame_03.png",
+          "reports/runs/20261115_collection_A_01/frames/frame_04.png"
+        ],
+        "recorded_robot_epoch": 1793712042.131866,
+        "capture_report": "reports/runs/20261115_collection_A_01/capture.json",
+        "stationary_confirmation": "VERIFIED_FROM_FRESH_ODOMETRY_AND_OPERATOR",
+        "visual_framing": "QUALIFIED",
+        "static_footprint_radius_0_25m": "FREE",
+        "automatic_navigation_arrival": "NOT_TESTED",
+        "arm_release_workspace": "NOT_TESTED",
+        "physical_release_and_correct_resting_area": "NOT_TESTED"
+      },
+      "confirmation_level": "candidate",
+      "status": "CANDIDATE_NOT_FIELD_VALIDATED",
+      "field_validated": false,
+      "hardware_ready": false
+    }
+  },
+  "layout_version": "corner_20261115_height_adjusted_A_03",
+  "status": "CANDIDATE_NOT_FIELD_VALIDATED",
+  "field_validated": false,
+  "hardware_ready": false
+}

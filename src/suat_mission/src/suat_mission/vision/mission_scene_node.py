@@ -20,6 +20,7 @@ from suat_mission.vision.experimental_vision import ExperimentalVision
 from suat_mission.vision.mission_overlay import MissionOverlay, draw_scene
 from suat_mission.manipulation.field_grasp_geometry import FieldGraspGeometry
 from suat_mission.manipulation.pickup_geometry import PickupGeometry,GeometryUnavailable,observe_payload_volume
+from suat_mission.navigation.pickup_depth import floor_cells
 
 
 class SceneNode:
@@ -27,11 +28,18 @@ class SceneNode:
         root=Path(rospy.get_param('~workspace_root'))
         filename=Path(rospy.get_param('~geometry_file'))
         self.geometry=PickupGeometry.load(filename);self.measurement=FieldGraspGeometry(self.geometry)
+        mount_file = root/'data/navigation/pickup_depth_camera.json'
+        self.pickup_depth_mount = None
+        if mount_file.is_file() and self.measurement.method == 'rigid_rgbd':
+            mount = json.loads(mount_file.read_text(encoding='utf-8'))
+            base_id = self.geometry.calibration_id.partition('|official-comparison:')[0]
+            if mount['calibration_id'] == base_id:
+                self.pickup_depth_mount = mount
         self.active={};self.lock=threading.Lock();self.bridge=CvBridge()
         self.frames=threading.Condition()
         self.pending_frame=None
         self.stationary_camera_tracking=bool(rospy.get_param('~stationary_camera_tracking', False))
-        if not self.stationary_camera_tracking:
+        if not self.stationary_camera_tracking or self.pickup_depth_mount:
             self.tf=tf2_ros.Buffer();self.listener=tf2_ros.TransformListener(self.tf)
         self.detector=ExperimentalVision.from_template_directory(root/'src/suat_mission/assets/templates')
         self.search_label=rospy.get_param('~target_label','clock')
@@ -219,8 +227,27 @@ class SceneNode:
                     change = self.measurement.pickup_change(depth, k, active['pickup_reference'], active['label'])
                 except GeometryUnavailable:
                     pass
+            pickup_depth = None
+            if (self.pickup_depth_mount and active.get('phase') == 'observe_objects'
+                    and abs(stamp-depth_msg.header.stamp.to_sec()) <= .06):
+                try:
+                    # The mounting rotation in the published optical TF does
+                    # not include the measured tilt. Keep the RGB-D calibration.
+                    base = self.tf.lookup_transform(
+                        'map', 'base_footprint', color.header.stamp, rospy.Duration(.03)).transform
+                    mount = self.pickup_depth_mount
+                    points = self.measurement.camera_points(depth, k, 4)
+                    extrinsic = np.asarray(self.geometry.values['camera_to_arm_mm'])
+                    cells = floor_cells(points, extrinsic, mount['camera_xy_in_base_m'],
+                                        mount['arm_yaw_in_base_rad'], floor)
+                    q = base.rotation
+                    base_yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
+                    pickup_depth = {'stamp': stamp, 'cells': cells,
+                                    'pose': [base.translation.x, base.translation.y, base_yaw]}
+                except tf2_ros.TransformException:
+                    pass  # An unavailable timed pose does not invalidate object detections.
             if self.publish_scene(color,objects,tool,hand,placement,floor,camera_model,
-                                  raised_payload=raised,pickup_change=change):
+                                  raised_payload=raised,pickup_change=change,pickup_depth=pickup_depth):
                 accepted={o['object_id'] for o in objects if o['support_frames']>=self.target_min_frames}
                 self.overlay.render(color,image,active,diagnostics,accepted,tool,hand,placement,None,floor)
         except Exception as exc:
@@ -230,7 +257,7 @@ class SceneNode:
                 self.overlay.render(color,image,active,diagnostics,set(),{},{},None,None,None,str(exc))
 
     def publish_scene(self,color,objects,tool,hand,placement,floor,camera_model,target_top=None,
-                      raised_payload=None,pickup_change=None):
+                      raised_payload=None,pickup_change=None,pickup_depth=None):
         stamp=color.header.stamp.to_sec()
         with self.lock:
             if stamp<float(self.active.get('stamp',0.)):return
@@ -241,7 +268,8 @@ class SceneNode:
                 'support_frames':min(3,self.source_frames),'objects':[o for o in objects if o['support_frames']>=self.target_min_frames],
                 'manipulation':{'tool':tool,'gripper':hand,'calibration':calibration,
                     'placement':placement,'floor_z_mm':floor,'camera':camera_model,'target_top':target_top,
-                    'raised_payload':raised_payload,'pickup_change':pickup_change}}
+                    'raised_payload':raised_payload,'pickup_change':pickup_change,
+                    'pickup_depth':pickup_depth}}
             self.pub.publish(String(data=json.dumps(payload)))
             self.status.publish(String(data=json.dumps({'state':'streaming','stamp':stamp,
                 'instances':len(payload['objects']),'tool':tool.get('state'),

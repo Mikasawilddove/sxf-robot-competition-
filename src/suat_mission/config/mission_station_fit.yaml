@@ -1,0 +1,127 @@
+execution_backend: serial_rgbd
+arm_serial_device: ""
+pickup_geometry_file: data/calibration/official/competition_geometry.yaml
+official_calibration_profile: data/calibration/official/competition_full.yaml
+recorded_route_file: data/navigation/recorded_stations_20261115.json
+additional_waypoints_file: data/waypoints/collection_bcd_candidates_20261117.json
+board_geometry_file: data/calibration/board_view_candidates/classification_arrival_20261115_03_v1.json
+board_forward_4cm: true
+max_base_alignments: 2
+max_base_adjustment_mm: 100.0
+base_alignment_tolerance_m: 0.01
+cake_grid_pitch_mm: 145.0
+manipulation_confirm_frames: 2
+cake_left_view_pose_mm:
+- 70.21
+- 148.21
+- 113.0
+cake_left_carry_clearance:
+  pose_mm:
+  - 70.21
+  - 148.21
+  - 113.0
+  outer_radius_mm: 230.0
+  lowest_overhang_mm: 140.0
+holding_observation_timeout: 2.0
+max_pick_retries: 1
+allow_cake_degradation: true
+max_cake_search_cycles: 2
+initial_cycle_budget_seconds: 120.0
+hardware_ready: false
+mission_scope: full
+identity_source_verified: false
+feedback_source_verified: false
+placement_source_verified: false
+control_chain_verified: false
+calibration_id: ''
+board_slots_confirmed: false
+board_slots:
+- B
+- C
+- D
+board_axis: x
+board_reverse: false
+board_votes: 3
+board_frames: 8
+board_timeout: 12.0
+board_roi: []
+target_min_confidence: 0.6
+target_frames: 5
+target_min_frames: 3
+target_max_distance_px: 35.0
+target_roi: []
+sorting_points:
+- Sorting_W
+- Sorting_N
+- Sorting_E
+- Sorting_S
+cake_sorting_points:
+- Sorting_W
+- Sorting_N
+- Sorting_E
+- Sorting_S
+board_fallback_zone: D
+max_board_read_cycles: 1
+each_count: 3
+collection_placement_mode: flat
+collection_stack_release_gap_mm: 20.0
+collection_center_extra_height_mm: 30.0
+collection_line_margin_mm: 0.5
+collection_support_z_tolerance_mm: 6.0
+collection_max_tilt_deg: 4.6
+collection_min_overlap: 0.85
+collection_support_inset_mm: 12.0
+collection_complete_top_fraction: 0.85
+mission_timeout: 600.0
+judge_clock_already_running: false
+startup_delay: 0.0
+stop_margin: 1.0
+record_max_hz: 10.0
+record_max_bytes: 1048576
+action_timeout: 60.0
+observation_max_age: 2.0
+navigation_speed: fast
+navigation_timeout: 60.0
+feedback_timeout: 15.0
+pickup_suction_dwell_s: 0.0
+observation_timeout: 5.0
+waypoint_map_identity: {}
+calibration_files: {}
+calibration_verified: false
+arm_bounds: []
+arm_z_bounds: []
+grasp_z: {}
+approach_offset: 0.0
+lift_offset: 0.0
+arm_arrived_topic: /suat/arm_arrived
+object_attached_topic: /suat/object_attached
+board_direction_source: ''
+board_direction_reference: ''
+board_geometry_id: ''
+board_image_size: []
+board_corners: []
+board_normalized_size:
+- 300
+- 100
+board_slot_edges:
+- 0.0
+- 0.3333333333333333
+- 0.6666666666666666
+- 1.0
+board_detector_source: ''
+board_detector_publisher: ''
+board_image_topic: /camera/color/image_raw
+board_score_semantics: ''
+record_topics:
+- /suat/mission/command
+- /suat/mission/stop
+- /suat/perception/instances
+- /suat/manipulation/active
+- /move_base/result
+- /cmd_vel
+- /odom
+- /suat/navigation/raw_cmd_vel
+- /suat/navigation/smoothed_cmd_vel
+board_station_records_file: data/waypoints/board_station_fitted.json
+pickup_stations_file: data/waypoints/pickup_stations_fitted.json
+navigation_keepout_file: data/navigation/central_pickup_keepout_fitted.json

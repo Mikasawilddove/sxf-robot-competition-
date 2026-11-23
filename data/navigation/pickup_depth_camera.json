@@ -1,0 +1,6 @@
+{
+  "calibration_id": "e6e4276_west_cake_20cm_RTovMS99",
+  "camera_xy_in_base_m": [0.1281365314, 0.0314570179],
+  "arm_yaw_in_base_rad": -0.095,
+  "source": "Four-side RGB-D survey 20261103_195247, central_fit_matched.json. Local depth only."
+}

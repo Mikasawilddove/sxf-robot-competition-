@@ -3,6 +3,7 @@ import math
 
 
 BRAKING_LATENCY_S = .20
+MAX_FORWARD_HEADING_ERROR_RAD = .42
 
 
 def angle_error(target, current):
@@ -10,7 +11,8 @@ def angle_error(target, current):
 
 
 class PathTracker:
-    LOOKAHEAD = .16
+    LOOKAHEAD = .11
+    BRAKING_RANGE = .16
 
     def __init__(self, points, yaw, xy_tolerance, yaw_tolerance, speed, contact_end=None):
         self.points = [tuple(points[0])]
@@ -53,7 +55,9 @@ class PathTracker:
                     best = min(best, (math.hypot(x-a[0]-fraction*dx, y-a[1]-fraction*dy), progress))
             if best[0] < float('inf'):
                 self.progress = best[1]
-            capture = self.xy_tolerance
+            # Use the inner half for the position-to-heading handoff. Keep
+            # the normal arrival tolerance as hysteresis while stopping.
+            capture = .5*self.xy_tolerance
             if not in_contact and self.near_goal and distance <= capture:
                 self.position_reached = True
         if self.position_reached:
@@ -82,14 +86,15 @@ class PathTracker:
             # speed mode or controller.
             target_v = self.speed['linear']
             if not in_contact and self.near_goal:
-                clearance = max(0., distance-.35*self.xy_tolerance)
+                clearance = max(0., distance-.30*self.xy_tolerance)
                 target_v = min(target_v, braking_speed(clearance,self.speed['accel_linear']))
             if forward_clearance is not None:
                 target_v = min(target_v, braking_speed(forward_clearance,self.speed['accel_linear']))
             # A differential drive cannot translate at the straight-line cap
             # while also producing a tight turn. Projecting the same fast cap
             # onto the route heading is continuous control, not a profile swap.
-            target_v *= max(0., math.cos(error))
+            heading_floor = math.cos(MAX_FORWARD_HEADING_ERROR_RAD)
+            target_v *= max(0., (math.cos(error)-heading_floor)/(1.-heading_floor))
         # One angular controller is used for the complete leg.  At large
         # heading error it turns under the same fast cap while the continuous
         # forward projection tends to zero; after XY capture the same law
@@ -114,7 +119,7 @@ class PathTracker:
 
     @property
     def near_goal(self):
-        return self.lengths[-1]-self.progress <= self.LOOKAHEAD
+        return self.lengths[-1]-self.progress <= self.BRAKING_RANGE
 
     def arrived(self, pose, measured_v, measured_w):
         return (self.position_reached and self.v == self.w == 0.

@@ -434,6 +434,7 @@ class SerialMissionRuntime:
                 if adjustment_norm > 1.:
                     item = {
                         'object_id': option.object_id,
+                        'label': option.label,
                         'dx_mm': float(adjustment[0]),
                         'dy_mm': float(adjustment[1]),
                         'distance_mm': float(adjustment_norm),

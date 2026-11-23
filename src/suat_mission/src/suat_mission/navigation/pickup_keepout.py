@@ -10,9 +10,10 @@ PLANNING_MAP_TOPIC = '/suat/navigation/planning_map'
 KEEP_OUT_FILE = 'data/navigation/central_pickup_keepout.json'
 
 
-def pickup_station_goal(keepout, recorded, radius, clear):
+def pickup_station_goal(keepout, recorded, radius, clear, *, minimum_backoff_m=0.):
     x,y,yaw=recorded
-    for step in range(31):
+    first_step = math.ceil((minimum_backoff_m - 1e-9) / .005)
+    for step in range(first_step,31):
         backoff=step*.005
         pose=[x-backoff*math.cos(yaw),y-backoff*math.sin(yaw),yaw]
         if keepout.raster_distance(pose)>radius and clear(pose):
