@@ -29,7 +29,7 @@ class PathTracker:
         self.position_reached = False
         self.v = self.w = 0.
 
-    def command(self, pose, measured_w, dt, in_contact, *, measured_v=0.):
+    def command(self, pose, measured_w, dt, in_contact, *, measured_v=0., forward_clearance=None):
         x, y, yaw = pose
         distance = math.dist((x, y), self.points[-1])
         end = self.lengths[-1]
@@ -84,6 +84,8 @@ class PathTracker:
             if not in_contact and self.near_goal:
                 clearance = max(0., distance-.35*self.xy_tolerance)
                 target_v = min(target_v, braking_speed(clearance,self.speed['accel_linear']))
+            if forward_clearance is not None:
+                target_v = min(target_v, braking_speed(forward_clearance,self.speed['accel_linear']))
             # A differential drive cannot translate at the straight-line cap
             # while also producing a tight turn. Projecting the same fast cap
             # onto the route heading is continuous control, not a profile swap.

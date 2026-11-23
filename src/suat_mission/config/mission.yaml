@@ -10,7 +10,6 @@ max_base_alignments: 2
 max_base_adjustment_mm: 100.0
 base_alignment_tolerance_m: 0.01
 cake_grid_pitch_mm: 145.0
-cake_pickup_reference_x_mm: 347.95
 manipulation_confirm_frames: 2
 cake_left_view_pose_mm:
 - 70.21
@@ -64,7 +63,9 @@ cake_sorting_points:
 board_fallback_zone: D
 max_board_read_cycles: 1
 each_count: 3
-collection_placement_mode: flat
+collection_placement_mode: adaptive
+collection_stack_release_gap_mm: 20.0
+collection_center_extra_height_mm: 30.0
 collection_line_margin_mm: 0.5
 collection_support_z_tolerance_mm: 6.0
 collection_max_tilt_deg: 4.6

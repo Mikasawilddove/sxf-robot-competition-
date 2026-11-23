@@ -7,6 +7,14 @@ import math
 from suat_mission.contracts import ActionContext
 
 
+class ArmTargetMissed(RuntimeError):
+    """The target was missed, but the controller confirmed that motion stopped."""
+
+    def __init__(self, message, measured_xyz):
+        super().__init__(message)
+        self.measured_xyz = measured_xyz
+
+
 def matched_reply_or_fault(frames,sequence,sent_at):
     """A normal reply must never hide a fresh controller/parse fault."""
     for frame in frames:
@@ -98,7 +106,9 @@ def recover_pose(io,target,context,*,tolerance_mm,max_moves,stop_budget_s,
                 raise ValueError('measured feedback correction made no progress')
         if report['final_error_mm']<=tolerance_mm:
             report['outcome']='measured_target_reached'
-        else:report['error']='bounded recovery exhausted before measured target convergence'
+        else:
+            report['error']='bounded recovery exhausted before measured target convergence'
+            report['target_missed']=True
     except (Exception,KeyboardInterrupt) as exc:
         report['error']=str(exc) or type(exc).__name__
         report['outcome']='timeout' if isinstance(exc,TimeoutError) else 'failed'

@@ -119,11 +119,11 @@ def _overlap(a, b):
 
 
 def _release(payload, center, support_z, layer, support_id, gap, limits,
-             approach_z, fraction=None):
+             approach_z, fraction=None, approach_gap=40.):
     z = support_z + payload.height_mm + limits.cup_offset_mm + gap
     xyz = (center[0] + payload.cup_from_center_mm[0],
            center[1] + payload.cup_from_center_mm[1], z)
-    above = (*xyz[:2], max(z + 40., approach_z))
+    above = (*xyz[:2], max(z + approach_gap, approach_z))
     return Release(payload.object_id, center,
                    square(center, payload.width_mm, payload.yaw_rad),
                    layer, support_id, support_z,
@@ -167,6 +167,24 @@ def flat(payload, *, polygon, floor_z, sites, placed, obstacles, remaining,
     return best
 
 
+def stack_on(payload, top, *, polygon, layer, obstacles, limits, approach_z,
+             approach_gap=40.):
+    """Build a stack release from a measured support, independently of IK."""
+    if (not top.complete or len(top.polygon_mm) < 3 or abs(_area(top.polygon_mm)) <= 0.
+            or not all(math.isfinite(v) for v in (*top.center_mm, top.z_mm, top.tilt_rad))
+            or abs(top.tilt_rad) > limits.max_tilt_rad):
+        return None
+    footprint = square(top.center_mm, payload.width_mm, payload.yaw_rad)
+    fraction = overlap_area(footprint, top.polygon_mm) / (payload.width_mm ** 2)
+    if (fraction < limits.min_overlap
+            or not inside(footprint, polygon, limits.line_margin_mm)
+            or not inside((top.center_mm,), top.polygon_mm, limits.support_inset_mm)
+            or any(_overlap(footprint, occupied) for occupied in obstacles)):
+        return None
+    return _release(payload, top.center_mm, top.z_mm, layer, top.object_id,
+                    limits.stack_release_gap_mm, limits, approach_z, fraction, approach_gap)
+
+
 def stack(payload, *, polygon, floor_z, sites, placed, obstacles, tops,
           remaining, limits, approach_z, reachable, depth):
     """Place layer one on the floor, then use a newly measured support top."""
@@ -179,28 +197,14 @@ def stack(payload, *, polygon, floor_z, sites, placed, obstacles, tops,
 
     previous = placed[-1]
     for top in tops:
-        if (top.object_id != previous.object_id or not top.complete
-                or len(top.polygon_mm) < 3 or abs(_area(top.polygon_mm)) <= 0.
-                or not all(math.isfinite(value) for value in
-                           (*top.center_mm, top.z_mm, top.tilt_rad))
-                or abs(top.tilt_rad) > limits.max_tilt_rad
+        if (top.object_id != previous.object_id
                 or abs(top.z_mm - previous.expected_top_z_mm)
                 > limits.support_z_tolerance_mm
                 or not inside((top.center_mm,), previous.footprint_mm,
                               limits.support_inset_mm)):
             continue
-        footprint = square(top.center_mm, payload.width_mm, payload.yaw_rad)
-        fraction = overlap_area(footprint, top.polygon_mm) / (payload.width_mm ** 2)
-        if (fraction < limits.min_overlap
-                or not inside(footprint, polygon, limits.line_margin_mm)
-                or not inside((top.center_mm,), top.polygon_mm,
-                              limits.support_inset_mm)
-                or any(_overlap(footprint, occupied) for occupied in obstacles)):
-            continue
-        plan = _release(payload, top.center_mm, top.z_mm,
-                        previous.layer + 1, top.object_id,
-                        limits.stack_release_gap_mm, limits,
-                        approach_z, fraction)
-        if reachable(plan):
+        plan = stack_on(payload, top, polygon=polygon, layer=previous.layer + 1,
+                        obstacles=obstacles, limits=limits, approach_z=approach_z)
+        if plan is not None and reachable(plan):
             return plan
     raise NoSite("no complete, level and reachable top of the current stack")

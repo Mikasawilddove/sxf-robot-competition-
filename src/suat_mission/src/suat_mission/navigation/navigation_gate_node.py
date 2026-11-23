@@ -26,6 +26,7 @@ from suat_mission.navigation.navigation_gate import (
 from suat_mission.navigation.path_tracker import PathTracker
 from suat_mission.navigation.navigation_map import load_binding, verify_map
 from suat_mission.navigation.classification_contour import ClassificationContour
+from suat_mission.navigation.field_routes import StaticPlanner
 from suat_mission.navigation.pickup_keepout import KEEP_OUT_FILE, PLANNING_MAP_TOPIC, PickupKeepout
 from suat_mission.navigation.navigation_profiles import speed_profile, path_travel_fault
 from suat_mission.navigation.corner_egress import (
@@ -490,12 +491,26 @@ class Node:
                 if loaded_radius is not None and self.keepout is not None:
                     keepout_radius = self.keepout.radius_for_payload(base_radius, radius,
                         spec.get('payload_lowest_overhang_mm'))
+                west_arrival = spec.get('west_arrival', False)
+                if west_arrival and (self.keepout is None or not self.keepout.on_corrected_west_side(goal)
+                                     or self.keepout.raster_distance(goal) <= keepout_radius):
+                    raise ValueError('west station goal lacks measured brick clearance')
                 origin=self.map_pose
                 odom=self.odom[5:8]
                 contact_end=None
                 walls={}
                 footprints = self.saved_map_footprints(radius, keepout_radius)
-                if (self.keepout is not None and self.keepout.on_corrected_west_side(origin)
+                keepout_exit = spec.get('keepout_departure_end')
+                if keepout_exit is not None:
+                    if (self.keepout is None or len(keepout_exit) != 2 or len(points) < 2
+                            or math.dist(keepout_exit, points[1]) > 1e-5
+                            or math.dist(origin[:2], keepout_exit) > .60
+                            or not self.keepout.departure_path_clear([origin, keepout_exit],
+                                    keepout_radius, allow_initial=True, allow_overlap=True)
+                            or not StaticPlanner(self.raw_map_grid, radius=radius).segment_free(origin, keepout_exit)):
+                        raise ValueError('central departure does not clear the saved-map footprint')
+                    footprints = ((self.raw_map_grid, radius),)
+                elif (self.keepout is not None and self.keepout.on_corrected_west_side(origin)
                         and self.keepout.distance(origin) <= keepout_radius):
                     segments = [origin[:2], *points[1:]]
                     if (self.keepout.on_corrected_west_side(goal)
@@ -517,7 +532,7 @@ class Node:
                     proof=contact_path(self.map_grid,origin,[contact_end],radius,_cache=walls)
                     if not proof['escaped_initial_overlap']:
                         raise ValueError('path prefix does not clear original wall contact')
-                tracker=PathTracker(points,goal[2],xy,angle,self.speed,contact_end)
+                tracker=PathTracker(points,goal[2],xy,angle,self.speed,contact_end or keepout_exit)
                 token=self.gate.arm(now)
                 try:
                     self.pub=rospy.Publisher('/cmd_vel',Twist,queue_size=1,latch=False)
@@ -529,6 +544,8 @@ class Node:
                 self.route={'id':uuid.uuid4().hex,'status':'ACTIVE','error':None,'at':now,
                             'tracker':tracker,'radius':radius,'origin':origin,'odom_origin':odom,
                             'central_keepout_radius_m':keepout_radius,
+                            'west_arrival':west_arrival,
+                            'keepout_departure':keepout_exit is not None,
                             'walls':walls,
                             'contact':contact_end is not None,'moving':False,'peak_mps':0.,
                             'reversals':0,'last_turn':0}
@@ -564,7 +581,20 @@ class Node:
             measured_v,measured_w=self.odom[3:5]
             dt=min(.10,now-route['at'])
             route['at']=now
-            v,w=tracker.command(pose,measured_w,dt,route['contact'],measured_v=measured_v)
+            clearance = None
+            keepout_radius = route['central_keepout_radius_m']
+            leaving_keepout = (route.get('keepout_departure') and
+                               self.keepout.distance(pose) <= keepout_radius)
+            if route['west_arrival'] and not leaving_keepout and (tracker.near_goal or math.dist(pose[:2], tracker.points[-1]) <= .16):
+                if self.keepout.raster_distance(pose) <= keepout_radius:
+                    raise ValueError('west station stopped inside the planned footprint')
+                clearance = self.keepout.west_forward_clearance(pose, keepout_radius)
+            v,w=tracker.command(pose,measured_w,dt,route['contact'] or leaving_keepout,measured_v=measured_v,
+                                forward_clearance=clearance)
+            if leaving_keepout:
+                ahead = (pose[0]+.03*math.cos(pose[2]), pose[1]+.03*math.sin(pose[2]))
+                if not self.keepout.moves_outward(pose, ahead):
+                    tracker.v = v = 0.  # Rotate toward the planned exit before translating.
             if tracker.arrived(pose,measured_v,measured_w):
                 route['status']='COMPLETED'
                 self.gate.stop('path_arrived')

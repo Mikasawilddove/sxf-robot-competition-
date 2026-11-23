@@ -174,39 +174,44 @@ class Navigator:
             reject('invalid navigation pose')
         start_keepout_overlap = (self.keepout is not None
                                  and self.keepout.distance(start) <= keepout_radius)
-        west_measured = self.planner_mode == 'path' and self.keepout is not None
-        west_goal = west_measured and pickup_station and self.keepout.on_corrected_west_side(goal)
-        west_origin = (west_measured and start_keepout_overlap
+        path_keepout = self.planner_mode == 'path' and self.keepout is not None
+        west_goal = (path_keepout and (pickup_station or pickup_view_grid is not None)
+                     and self.keepout.on_corrected_west_side(goal))
+        west_origin = (path_keepout and start_keepout_overlap
                        and self.keepout.on_corrected_west_side(start))
+        footprint_in_array = start_keepout_overlap and self.keepout.raster_distance(start) <= keepout_radius
+        center_departure = (footprint_in_array and path_keepout
+                            and pickup_view_grid is None and not pickup_approach)
         raw_grid = (self.grid(include_keepout=False)
-                    if keepout_radius < radius or west_goal or west_origin else None)
+                    if keepout_radius < radius or west_goal or west_origin or center_departure else None)
         # A 5 cm cell approximates the calibrated west edge. Use the measured
         # rectangle for that edge and retain the saved wall map at full radius.
-        if west_origin:
+        if center_departure or west_origin or (west_goal and pickup_view_grid is not None):
             grid = raw_grid
         pickup_raw_grid = (raw_grid if west_goal else grid) if pickup_station else None
-        grid_radius = radius if west_origin else keepout_radius
+        grid_radius = radius if grid is raw_grid else keepout_radius
         goal_keepout_overlap = (not pickup_station and self.keepout is not None and
                                 (self.keepout.raster_distance(goal) <= keepout_radius
                                  if pickup_view_grid is not None
                                  else self.keepout.distance(goal) <= keepout_radius))
         if goal_keepout_overlap:
             reject('goal body overlaps central pickup keepout')
-        if (start_keepout_overlap
-                and self.keepout.raster_distance(start) <= keepout_radius):
+        if footprint_in_array and not center_departure:
             reject('start body overlaps the physical central pickup array')
         evidence['initial_keepout_departure'] = bool(start_keepout_overlap)
         start_clear = (goal_is_free(grid,*start[:2],radius=grid_radius)
                        and (raw_grid is None or goal_is_free(raw_grid,*start[:2],radius=radius)))
+        if center_departure and not start_clear:
+            reject('central egress blocked by a wall or an obstacle on the saved map')
         if payload_outer_radius_mm is not None and not start_clear:
             reject('start footprint is blocked with the left payload')
         goal_radius = grid_radius if raw_grid is not None else goal_check_radius(radius)
         if pickup_view_grid is not None:
             if (not start_clear or math.dist(start[:2],goal[:2]) > .05
                     or self.keepout is None or not self.keepout.pickup_approach_clear(
-                        start,goal,goal_check_radius(radius,precise_pickup=True))):
+                        start,goal,keepout_radius if west_goal else goal_check_radius(radius,precise_pickup=True))):
                 reject('pickup view adjustment lacks a clear short approach')
-            if not goal_is_free(pickup_view_grid,*goal[:2],radius=goal_radius):
+            if not goal_is_free(pickup_view_grid,*goal[:2],radius=max(radius, goal_radius)):
                 reject('goal body footprint is blocked on selected map')
             # The raw walls use the station reserve and the central array
             # uses its analytic reserve. Keep the whole body clear in the
@@ -304,19 +309,28 @@ class Navigator:
             if start_keepout_overlap:
                 # A last pickup leg can end within the padding. Begin with a
                 # swept, outward-only segment back to the padded route.
-                heading=math.atan2(start[1]-self.keepout.center[1],start[0]-self.keepout.center[0])
-                for delta in (0., math.pi/4, -math.pi/4, math.pi/2, -math.pi/2):
-                    for distance in (.08,.12,.18):
-                        a=heading+delta
+                if center_departure:
+                    headings = [math.atan2(v, u) for u, v in self.keepout.outward_directions(start)]
+                    angles = (h+delta for delta in (0., math.pi/4, -math.pi/4) for h in headings)
+                    distances = (.08, .12, .18, .24, .32, .42, .54)
+                else:
+                    heading = math.atan2(start[1]-self.keepout.center[1],start[0]-self.keepout.center[0])
+                    angles = (heading+delta for delta in (0., math.pi/4, -math.pi/4, math.pi/2, -math.pi/2))
+                    distances = (.08, .12, .18)
+                for a in angles:
+                    for distance in distances:
                         p=(start[0]+distance*math.cos(a),start[1]+distance*math.sin(a))
-                        if (self.keepout.departure_path_clear([start,p],keepout_radius,allow_initial=True)
+                        if (self.keepout.departure_path_clear(
+                                [start,p], keepout_radius, allow_initial=True, allow_overlap=center_departure)
                                 and checker.segment_free(start,p)
                                 and actual_checker.segment_free(start,p)):
                             try:
                                 path=static.plan(p,end)
                             except ValueError:
                                 continue
-                            return [tuple(start[:2]),*path],attempt
+                            if center_departure:
+                                attempt['keepout_departure_end'] = list(p)
+                            return [tuple(start[:2]), *path],attempt
                 raise ValueError('no saved-map route out of pickup padding')
             return static.plan(origin,end),attempt
         def checked(points,handoff,attempt):
@@ -342,7 +356,7 @@ class Navigator:
                 keepout_clear = (
                     (len(approach_points) == 1 or self.keepout.departure_path_clear(
                         approach_points, keepout_radius,
-                        allow_initial=start_keepout_overlap))
+                        allow_initial=start_keepout_overlap, allow_overlap=center_departure))
                     and self.keepout.raster_segment_clear(*pairs[-1],keepout_radius)
                     and pickup_checker.segment_free(*pairs[-1])
                 )
@@ -353,7 +367,8 @@ class Navigator:
                 )
             else:
                 keepout_clear = self.keepout.departure_path_clear(
-                    points, keepout_radius, allow_initial=start_keepout_overlap)
+                    points, keepout_radius, allow_initial=start_keepout_overlap,
+                    allow_overlap=center_departure)
             if not keepout_clear:
                 raise ValueError('live path crosses central pickup keepout')
             if pickup_station:
@@ -373,7 +388,8 @@ class Navigator:
             attempt['accepted']=True
             return {'path_length_m':length,'path_xy':points,'timeout_s':leg_timeout(length,self.speed),
                     'saved_map_body_clear':body_clear,'initial_contact_recovery':recovery,
-                    'contact_handoff':handoff}
+                    'contact_handoff':handoff,
+                    'keepout_departure_end':attempt.get('keepout_departure_end')}
         if not start_clear:
             options=contact_handoffs(grid,start,goal,radius)
             for _,candidate,_ in options[:6]:
@@ -394,7 +410,11 @@ class Navigator:
                        'no clear automatic departure connection to the recorded goal')
         else:
             try:
-                if math.dist(start[:2],goal[:2])<=.05:
+                if center_departure or (west_origin and not west_goal):
+                    # The global planner sees the rasterized array and can
+                    # reject this analytic-clear start before it offers a path.
+                    points, attempt = fixed_points()
+                elif math.dist(start[:2],goal[:2])<=.05:
                     attempt={'planner_start':list(start),'planner_goal':list(goal)}
                     evidence['planning_attempts'].append(attempt)
                     points=[start[:2],goal[:2]]
@@ -712,6 +732,7 @@ class Navigator:
                     output_lease_opened=False,output_released=False,stationary=False)
         route={}
         completed=False
+        west_arrival = bool(plan.get('measured_west_edge', {}).get('arrival'))
         parameter='/suat_navigation_gate/route_request'
         loaded = 'payload_outer_radius_mm' in plan
         try:
@@ -727,7 +748,9 @@ class Navigator:
                 self.health_check()
             request=dict(points=plan['path_xy'],goal=list(item['pose']),
                 contact_end=(plan['contact_handoff'][:2] if plan['contact_handoff'] else []),
-                xy_tolerance=xy,yaw_tolerance=yaw_tolerance)
+                xy_tolerance=xy,yaw_tolerance=yaw_tolerance, west_arrival=west_arrival)
+            if plan.get('keepout_departure_end'):
+                request['keepout_departure_end'] = plan['keepout_departure_end']
             if loaded:
                 request['loaded_radius_m'] = plan['body_radius_m']
                 if 'payload_lowest_overhang_mm' in plan:
@@ -795,6 +818,8 @@ class Navigator:
             final_error,final_yaw=arrival_error(item['pose'],report['actual_pose'])
             report.update(final_error_m=final_error,final_yaw_error_rad=final_yaw)
             report['arrival_confirmed']=completed and final_error<=xy and final_yaw<=yaw_tolerance
+            if west_arrival and self.keepout.raster_distance(report['actual_pose']) <= plan['central_keepout_radius_m']:
+                report.update(arrival_confirmed=False, error='west station stopped inside the planned footprint')
         report['passed']=(report['arrival_confirmed'] and report['output_released']
                           and not report.get('stop_error'))
         if not report['passed']:

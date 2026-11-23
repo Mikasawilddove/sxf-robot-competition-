@@ -24,7 +24,7 @@ import xmlrpc.client
 import rospy
 from suat_mission.manipulation.arm_feedback import SwiftProParser
 from suat_mission.manipulation.arm_path import travel_dwell
-from suat_mission.manipulation.arm_recovery import matched_reply_or_fault, recover_pose
+from suat_mission.manipulation.arm_recovery import ArmTargetMissed, matched_reply_or_fault, recover_pose
 from suat_mission.contracts import ActionContext
 
 
@@ -316,8 +316,9 @@ class ArmSession:
     def go(self, stage, xyz, *, loaded=False, deadline=None, target_prevalidated=False):
         end=min(self.now()+75., deadline) if deadline is not None else self.now()+75.
         ctx = ActionContext(self.run.name, stage, 'arm_pose', '', 0, end)
+        tolerance_mm = 8. if stage == 'contact' and not loaded else self.correction_tolerance_mm
         try:
-            result = recover_pose(self, xyz, ctx, tolerance_mm=self.correction_tolerance_mm,
+            result = recover_pose(self, xyz, ctx, tolerance_mm=tolerance_mm,
                                   max_moves=1, stop_budget_s=3., stop_after_success=False,
                                   target_prevalidated=target_prevalidated,
                                   move_with_feedback=self.move)
@@ -330,6 +331,11 @@ class ArmSession:
             error = result.get('error', 'measured pose did not reach target')
             if result.get('final_error_mm') is not None:
                 error += ' (measured error %.1f mm)' % result['final_error_mm']
+            stop = result.get('stop', {})
+            if (stage == 'contact' and result['outcome'] == 'failed' and result.get('target_missed')
+                    and not result.get('stop_error') and stop.get('acknowledged') is True
+                    and stop.get('controller_idle') is True):
+                raise ArmTargetMissed(stage + ': ' + error, result['measurements'][-1]['xyz'])
             raise RuntimeError(stage + ': ' + error)
         return result
 

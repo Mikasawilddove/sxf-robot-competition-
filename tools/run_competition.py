@@ -404,6 +404,8 @@ def main():
                         help='automatically align at the saved A placement after Enter, before motion')
     parser.add_argument('--to-board',action='store_true',
                         help='one Enter for Start_A to the board station at the selected speed')
+    parser.add_argument('--central-survey', action='store_true',
+                        help='one Enter for W, N, E, S stationary RGB-D captures')
     parser.add_argument('--board-station', help='fix the recorded station ID for a --to-board comparison')
     parser.add_argument('--amcl-profile', choices=tuple(AMCL_COMPARISON),
                         help='set and record the AMCL thresholds for this A-start run')
@@ -416,8 +418,11 @@ def main():
     parser.add_argument('--calibration-preview',action='store_true',
                         help='launch observations and return without preparing or starting arm/task execution')
     args=parser.parse_args()
-    if args.to_board and (not args.at_start_a or args.calibration_preview):
-        parser.error('--to-board requires --at-start-a and is separate from --calibration-preview')
+    navigation_only = args.to_board or args.central_survey
+    if args.central_survey and args.to_board:
+        parser.error('select one navigation survey')
+    if navigation_only and (not args.at_start_a or args.calibration_preview):
+        parser.error('navigation-only entries require --at-start-a and exclude --calibration-preview')
     if args.board_station and not args.to_board:
         parser.error('--board-station requires --to-board')
     if args.amcl_profile and not args.at_start_a:
@@ -430,7 +435,7 @@ def main():
         parser.error('mission configuration missing: '+str(mission_config))
     configuration=yaml.safe_load(mission_config.read_text(encoding='utf-8'))
     geometry = None
-    if not args.to_board:
+    if not navigation_only:
         configured_geometry = args.geometry or configuration.get('pickup_geometry_file')
         if not configured_geometry:
             parser.error('mission configuration requires pickup_geometry_file')
@@ -445,7 +450,7 @@ def main():
         found = result.stdout.strip() or result.stderr.strip()
         raise RuntimeError('suat_mission resolves to %s; source the devel/setup.bash under %s'
                            % (found, root))
-    if not args.to_board:
+    if not navigation_only:
         from suat_mission.vision.experimental_vision import TEMPLATE_FILES
         templates = root/'src/suat_mission/assets/templates'
         missing = [str(templates/name) for files in TEMPLATE_FILES.values()
@@ -460,7 +465,7 @@ def main():
     keepout_file=configuration.get('navigation_keepout_file',KEEP_OUT_FILE)
     original_geometry = geometry
     profile = values = None
-    if not args.to_board:
+    if not navigation_only:
         from suat_mission.automation.scope import select_scope
         from suat_mission.manipulation.official_calibration import bind_official_geometry
         from suat_mission.manipulation.pickup_geometry import PickupGeometry
@@ -481,7 +486,7 @@ def main():
             parser.error('missing thefile.txt calibration for ' + ', '.join(missing))
     entered_at=None
     if not args.calibration_preview:
-        preflight_before_enter(root, configuration, to_board=args.to_board)
+        preflight_before_enter(root, configuration, to_board=navigation_only)
         if not sys.stdin.isatty():
             parser.error('one fresh Enter must come from the operator terminal')
         # The operator may place the robot after opening the A-start console.
@@ -491,10 +496,14 @@ def main():
             prompt = ('Press Enter once to align at A and navigate to the board station: '
                       if args.to_board else
                       'Place Spark at A facing D. Press Enter once to start: ')
+            if args.central_survey:
+                prompt = 'Place Spark at A facing D. Press Enter once for W, N, E, S survey: '
             if input(prompt)!='':
                 parser.error('press Enter on an empty line')
             entered_at=time.monotonic()
-    prefix='a_to_board_acceptance_' if args.to_board else 'competition_start_'
+    entry_scope = 'central-survey' if args.central_survey else 'to-board' if args.to_board else args.scope
+    prefix = {'central-survey':'central_array_capture_', 'to-board':'a_to_board_acceptance_'}.get(
+        entry_scope, 'competition_start_')
     logs=root/'reports/runs'/(prefix+time.strftime('%Y%m%d_%H%M%S'))
     logs.mkdir(parents=True,exist_ok=False)
     alignment_report=logs/'start_localization.json' if args.at_start_a else None
@@ -502,7 +511,7 @@ def main():
     if values is not None:
         geometry.write_text(json.dumps(values,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     (logs/'resource_selection.json').write_text(json.dumps({
-        'scope':'to-board' if args.to_board else args.scope,
+        'scope':entry_scope,
         'workspace_root':str(root), 'ros_package_path':package,
         'base_geometry_file':str(original_geometry) if values is not None else None,
         'resolved_geometry_file':str(geometry) if values is not None else None,
@@ -524,10 +533,10 @@ def main():
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
     ensure_ros_master(spawn, allow_start=not args.calibration_preview)
-    if args.to_board and '/suat_mission' in rosnode.get_node_names():
+    if navigation_only and '/suat_mission' in rosnode.get_node_names():
         raise RuntimeError('an existing mission node owns the official navigation name')
-    rospy.init_node('suat_mission' if args.to_board else 'suat_competition_launcher',
-                    anonymous=not args.to_board,disable_signals=True)
+    rospy.init_node('suat_mission' if navigation_only else 'suat_competition_launcher',
+                    anonymous=not navigation_only,disable_signals=True)
     def message(topic,timeout=1.):
         try:return json.loads(rospy.wait_for_message(topic,String,timeout=timeout).data)
         except rospy.ROSException:return None
@@ -537,7 +546,7 @@ def main():
             and state.get('workspace_root') not in (None,str(root))):
         raise RuntimeError('the existing mission belongs to another workspace: '
                            + str(state.get('workspace_root')))
-    if not args.to_board and mission_exists and state is None:
+    if not navigation_only and mission_exists and state is None:
         raise RuntimeError('existing mission state is unavailable; refusing to replace it')
     if state and any(state.get(key) for key in ('worker_id','preparing','prepared','recovery_required')):
         raise RuntimeError('existing mission is prepared, active or requires recovery; no second worker started')
@@ -547,7 +556,7 @@ def main():
                            + str(nav.get('workspace_root')))
     if nav and (nav.get('state')=='ARMED' or nav.get('active_goal')):
         raise RuntimeError('another navigation leg is active')
-    if not args.to_board and mission_exists:
+    if not navigation_only and mission_exists:
         rosnode.kill_nodes(['/suat_mission'])
         time.sleep(.5)
     if not args.calibration_preview:
@@ -664,6 +673,9 @@ def main():
         actual=rospy.get_param('/move_base/base_global_planner',None)
         raise RuntimeError('navigation did not become ready; global planner expected=%s actual=%s; '
                            'gate=%s; see %s' % (expected_global,actual,json.dumps(nav),logs))
+    if args.central_survey:
+        from central_array_survey import run
+        return run(root,configuration,keepout_file,logs,args.planner,speed=args.speed,entered_at=entered_at)
     if args.to_board:
         return navigate_to_board(root,configuration,keepout_file,logs,args.planner,args.board_station,
                                  speed=args.speed,entered_at=entered_at)

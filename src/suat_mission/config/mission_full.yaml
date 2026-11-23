@@ -107,7 +107,6 @@ board_station_records_file: data/waypoints/corner_20261115_A_03_candidates.json
 pickup_stations_file: data/waypoints/pickup_stations_39_candidate_20261119.json
 navigation_keepout_file: data/navigation/central_pickup_keepout_39_candidate_20261119.json
 cake_grid_pitch_mm: 145.0
-cake_pickup_reference_x_mm: 347.95
 placement_strategy: flat
 placement_observation_timeout: 8.0
 placement_policy:

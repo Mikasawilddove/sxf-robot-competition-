@@ -293,7 +293,7 @@ class FieldGraspGeometry:
             values=[*point,*normal,*(value for vertex in top for value in vertex[:2])]
             if not all(type(value) in (int,float) and math.isfinite(value) for value in values):
                 continue
-            polygon_top=np.asarray(top,dtype=np.float32)[:,:2]
+            polygon_top=np.ascontiguousarray(np.asarray(top)[:,:2],dtype=np.float32)
             width=float(widths.get(obj.get('label'),100.))
             area=abs(float(cv2.contourArea(polygon_top.reshape(-1,1,2))))
             nz=min(1.,max(-1.,abs(float(normal[2]))))

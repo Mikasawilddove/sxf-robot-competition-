@@ -174,7 +174,7 @@ def main():
     (run/'thefile.txt').write_text(' '.join(format(value,'.17g') for value in coefficients)+'\n')
     (run/'profile.yaml').write_text(yaml.safe_dump({'planes':[{'file':'thefile.txt','labels':['cake'],
         'image_size':report['image_size'],'top_z_mm':point[2]}]}))
-    mission_path=root/'src/suat_mission/config/mission_full_pickup_39_candidate_20261119.yaml'
+    mission_path=root/'src/suat_mission/config/mission.yaml'
     mission=yaml.safe_load(mission_path.read_text())
     mission['pickup_geometry_file']=str(run/'geometry.yaml')
     (run/'mission.yaml').write_text(yaml.safe_dump(mission,allow_unicode=True))

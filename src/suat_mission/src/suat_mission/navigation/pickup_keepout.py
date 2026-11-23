@@ -80,6 +80,15 @@ class PickupKeepout:
         return (self.precise_pickup and self.west_edge_inset > 0.
                 and abs(x) <= self.raster_half and y < -self.raster_half + self.west_edge_inset)
 
+    def west_forward_clearance(self, pose, radius):
+        if not self.on_corrected_west_side(pose):
+            return None
+        heading_x, heading_y = math.cos(pose[2]), math.sin(pose[2])
+        inward = self.c*heading_y - self.s*heading_x
+        if inward <= 0.:
+            return None
+        return max(0., (self.raster_distance(pose) - radius) / inward)
+
     def _distance(self, point, half):
         x, y = self.relative(point)
         west = -half + self.west_edge_inset
@@ -129,13 +138,32 @@ class PickupKeepout:
         """Allow a short observation approach into padding, not the block array."""
         return self.raster_segment_clear(start, end, radius)
 
-    def departure_path_clear(self, points, radius, allow_initial=False):
-        """Allow one continuous exit from padding, never through the array.
+    def outward_directions(self, point):
+        """Map-frame support directions at the nearest edge or corner."""
+        x, y = self.relative(point)
+        half = self.raster_half
+        west = -half + self.west_edge_inset
+        dx = x - min(half, max(-half, x))
+        dy = y - min(half, max(west, y))
+        length = math.hypot(dx, dy)
+        if length:
+            vectors = ((dx/length, dy/length),)
+        else:
+            faces = ((-half-x, -1., 0.), (x-half, 1., 0.),
+                     (west-y, 0., -1.), (y-half, 0., 1.))
+            nearest = max(face[0] for face in faces)
+            vectors = ((u, v) for clearance, u, v in faces if clearance >= nearest-1e-6)
+        return tuple((self.c*u-self.s*v, self.s*u+self.c*v) for u, v in vectors)
 
-        A recorded pickup station can be physically clear of the block
-        array while its body overlaps only the extra planning padding.  In that
-        case the path must immediately increase padded clearance; after it has
-        escaped, every remaining segment uses the normal padded keepout.
+    def moves_outward(self, start, end):
+        dx, dy = end[0]-start[0], end[1]-start[1]
+        return any(dx*u + dy*v > 1e-8 for u, v in self.outward_directions(start))
+
+    def departure_path_clear(self, points, radius, allow_initial=False, *, allow_overlap=False):
+        """Check one outward departure, then require full padded clearance.
+
+        Overlap recovery is restricted to the initial escape. An outward
+        supporting direction cannot push farther through the modeled array.
         """
         if len(points) < 2:
             return False
@@ -143,7 +171,8 @@ class PickupKeepout:
         if not allow_initial or not initially_padded:
             return all(self.segment_clear(a, b, radius)
                        for a, b in zip(points, points[1:]))
-        if self.raster_distance(points[0]) <= radius:
+        overlaps = self.raster_distance(points[0]) <= radius
+        if overlaps and not allow_overlap:
             return False
         escaped = False
         previous_distance = self.distance(points[0])
@@ -152,7 +181,11 @@ class PickupKeepout:
                 if not self.segment_clear(start, end, radius):
                     return False
                 continue
-            if not self.raster_segment_clear(start, end, radius):
+            if overlaps:
+                if not self.moves_outward(start, end):
+                    return False
+                overlaps = self.raster_distance(end) <= radius
+            elif not self.raster_segment_clear(start, end, radius):
                 return False
             distance = self.distance(end)
             if distance + 1e-6 < previous_distance:

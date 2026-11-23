@@ -10,6 +10,7 @@ class ObjectState(str, Enum):
     HELD_CONFIRMED = 'held_confirmed'
     HELD_UNCERTAIN = 'held_uncertain'
     PLACED_CONFIRMED = 'placed_confirmed'
+    RELEASE_ATTEMPTED = 'release_attempted'
     BLOCKED = 'blocked'
 
 

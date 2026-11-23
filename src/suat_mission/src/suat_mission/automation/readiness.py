@@ -155,11 +155,11 @@ def inspect_serial_config(config, binding):
             raise ValueError('cake_left_view_pose_mm requires a finite [x, y, z]')
         geometry.check_pose(view_pose,side_view=True)
         placement_mode = config.get('collection_placement_mode', 'flat')
-        if placement_mode not in ('flat', 'stack'):
+        if placement_mode not in ('flat', 'stack', 'adaptive'):
             issues.append({'code':'placement.mode',
-                           'detail':'collection_placement_mode must be flat or stack'})
+                           'detail':'collection_placement_mode must be flat, stack or adaptive'})
         stack_gap = config.get('collection_stack_release_gap_mm')
-        if (placement_mode == 'stack' and (type(stack_gap) not in (int,float)
+        if (placement_mode in ('stack', 'adaptive') and (type(stack_gap) not in (int,float)
                 or not math.isfinite(stack_gap) or stack_gap < 0)):
             issues.append({'code':'placement.stack_gap',
                            'detail':'stack mode requires a measured nonnegative release gap'})
