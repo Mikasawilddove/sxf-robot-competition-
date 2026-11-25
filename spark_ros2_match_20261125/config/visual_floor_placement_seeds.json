@@ -1,0 +1,19 @@
+{
+  "B": {
+    "zone": "B",
+    "label": "clock",
+    "calibration_id": "e6e4276_west_cake_20cm_RTovMS99|official-comparison:official-planar:1793704864000000000-1793704864000000000",
+    "pose_map": [
+      -0.928205707558969,
+      1.9624036740611333,
+      2.911957574510653
+    ],
+    "center_mm": [
+      337.94507598876953,
+      -77.3282470703125
+    ],
+    "grid_pitch_mm": 10.0,
+    "reason": "recorded release and approach both returned V1",
+    "source_run_id": "f120abbb04014cc29e08360cef104003"
+  }
+}

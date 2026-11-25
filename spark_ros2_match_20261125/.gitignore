@@ -1,0 +1,12 @@
+/.bootstrap/
+/.colcon/
+/.ros2
+/reports/
+/spark/reports/
+/spark/data/
+/spark/src/suat_mission/config/selected_map.yaml
+/spark/src/suat_mission/assets/templates/
+/spark/src/suat_mission/zone/_tpl/
+/spark/src/suat_mission/zone/zone_markers/
+/spark/devel/
+/spark/.catkin_workspace
