@@ -9,7 +9,6 @@ setup(
         ("share/spark_score_nav", ["package.xml"]),
     ],
     entry_points={"console_scripts": [
-        "preview = spark_score_nav.preview:main",
-        "grasp_place_preview = spark_score_nav.handoff_node:main",
+        "competition_controller = spark_score_nav.mission_controller:main",
     ]},
 )

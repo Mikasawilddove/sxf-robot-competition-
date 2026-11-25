@@ -2,7 +2,7 @@
 <package format="3">
   <name>spark_score_nav</name>
   <version>0.1.0</version>
-  <description>Spark-I trajectory preview under ROS 2.</description>
+  <description>Spark-I competition trajectory tracking under ROS 2.</description>
   <maintainer email="maintainer@example.invalid">SUAT team</maintainer>
   <license>UNLICENSED</license>
   <buildtool_depend>ament_python</buildtool_depend>
